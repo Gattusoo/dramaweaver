@@ -557,6 +557,12 @@ Provider 健康看板：
 #### POST /api/assistant/sessions/{id}/cancel/
 取消运行中的轮次 → `200`；没有运行中的轮次 → `409`。循环在下一次迭代前退出。
 
+#### POST /api/assistant/sessions/{id}/compact/
+`{instructions?}`（≤1000 字，聚焦摘要重点）→ `200` `{summary, first_kept_entry_id, tokens_before, compacted, details}`
+- **需该短剧写权限**（与 messages / tree/navigate 一致）：会话创建者被降级为只读成员后调用 → `403`，不写会话树、不调用摘要模型
+- 有运行中轮次 → `409`；权限判定先于运行中判定（只读成员即使轮次运行中也是 `403`）
+- 摘要模型调用走 small / `assistant_compaction.summary_model` 档（见成本优化一节）
+
 #### POST /api/assistant/sessions/{id}/feedback/（Phase 3.2.8 协作决策反馈）
 `{turn?, rating, comment?}` → `200 {rating, comment, turn}`
 - `rating` 1-5 整数必填；`comment` ≤500；`turn` 缺省取该会话最近一个协作轮（无 → `404`）

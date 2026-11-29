@@ -20,7 +20,9 @@ from apps.creation.assistant.compaction import (
 )
 from apps.creation.assistant.models import AssistantSession
 from apps.creation.assistant.session_tree import SessionStorage, SessionTree, SessionTreeManager
-from apps.creation.models import AgentConfig, Play, PlayStatus
+from apps.creation.models import (
+    AgentConfig, MemberRole, MemberStatus, Play, PlayMember, PlayStatus,
+)
 from apps.core.system.models import CustomUser
 
 
@@ -323,6 +325,9 @@ class CompactionApiTests(TestCase):
         self.user.role = UserRole.PRODUCER
         self.user.save()
         self.play = Play.objects.create(title="t", status=PlayStatus.DRAFT, created_by=self.user)
+        # compact 现在校验短剧写权限（2026-11-25 compact-write-permission）：属主成员行必需
+        PlayMember.objects.create(play=self.play, user=self.user, role=MemberRole.OWNER,
+                                  status=MemberStatus.ACTIVE)
         self.config = AgentConfig.objects.create(name="c", created_by=self.user)
         self.session = AssistantSession.objects.create(
             play=self.play, user=self.user, agent_config=self.config)

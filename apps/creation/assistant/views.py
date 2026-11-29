@@ -377,8 +377,13 @@ class AssistantSessionViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mi
 
         对齐Pi Agent /compact：LLM生成结构化摘要替换早期历史，原始条目保留在会话树。
         instructions 可选，用于聚焦摘要重点（如"保留角色设定相关决策"）。
+
+        手动压缩是会话写操作（改活动分支 + 付费摘要模型）：与 messages/tree_navigate
+        一致校验短剧写权限——只读成员 403，且权限判定先于参数校验与运行中 409。
         """
         session = self._own()
+        if not can_write_play(request.user, session.play):
+            raise PermissionDenied("对该短剧只有只读权限，不能压缩会话上下文")
         instructions = request.data.get("instructions") or ""
         if not isinstance(instructions, str):
             raise ValidationError({"instructions": "应为字符串"})
