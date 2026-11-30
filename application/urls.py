@@ -97,7 +97,12 @@ router.register(r"distribution-channels", distribution_views.DistributionChannel
 router.register(r"publications", distribution_views.PublicationViewSet)
 # assistant
 router.register(r"assistant/sessions", assistant_views.AssistantSessionViewSet, basename="assistant-session")
+router.register(r"assistant/runs", assistant_views.AssistantRunViewSet, basename="assistant-run")
+router.register(r"assistant/approvals", assistant_views.AssistantApprovalViewSet,
+                basename="assistant-approval")
 router.register(r"assistant/proposals", assistant_views.AssistantProposalViewSet, basename="assistant-proposal")
+router.register(r"assistant/change-sets", assistant_views.AssistantChangeSetViewSet,
+                basename="assistant-change-set")
 router.register(r"assistant/memories", assistant_views.AssistantMemoryViewSet, basename="assistant-memory")
 router.register(r"assistant/skills", assistant_views.AssistantSkillViewSet, basename="assistant-skill")
 router.register(r"assistant/evaluation", assistant_views.AssistantEvaluationViewSet, basename="assistant-evaluation")

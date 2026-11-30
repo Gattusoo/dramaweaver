@@ -1,8 +1,9 @@
 from rest_framework import serializers
 
 from .models import (
-    AgentFeedback, AssistantMessage, AssistantProposal, AssistantSession, CharacterVersion,
-    Inspiration, ReviewFeedback, ScriptVersion, SkillLibrary, StrategyExperiment,
+    AgentFeedback, AssistantApproval, AssistantChangeSet, AssistantMessage, AssistantProposal,
+    AssistantSession, CharacterVersion, Inspiration, ReviewFeedback, ScriptVersion, SkillLibrary,
+    StrategyExperiment,
 )
 
 
@@ -13,15 +14,39 @@ class AssistantMessageSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class AssistantApprovalSerializer(serializers.ModelSerializer):
+    """执行审批（P1-1）：写操作只走 approve/reject 动作，字段全部只读。"""
+    can_decide = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AssistantApproval
+        fields = ["id", "run", "session", "play", "tool_name", "tool_use_id",
+                  "assistant_message", "args_hash", "args_summary", "risk", "effect",
+                  "stage", "status", "scope", "policy_fingerprint", "payer",
+                  "requested_by", "reason", "requested_at", "expires_at", "decided_by",
+                  "decided_at", "decision_reason", "consumed_at", "resume_seq",
+                  "can_decide", "created_at", "updated_at"]
+        read_only_fields = fields
+
+    def get_can_decide(self, obj):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        return bool(user and getattr(user, "is_authenticated", False)
+                    and obj.status == "PENDING" and obj.payer_id == user.pk)
+
+
 class AssistantSessionSerializer(serializers.ModelSerializer):
     play_id = serializers.IntegerField(write_only=True)
     running_task_id = serializers.SerializerMethodField()
+    waiting_task_id = serializers.SerializerMethodField()
+    pending_approval = serializers.SerializerMethodField()
     last_cursor = serializers.SerializerMethodField()
     max_cost = serializers.SerializerMethodField()
 
     class Meta:
         model = AssistantSession
-        fields = ["id", "play", "play_id", "user", "title", "status", "running_task_id", "last_cursor",
+        fields = ["id", "play", "play_id", "user", "title", "status", "running_task_id",
+                  "waiting_task_id", "pending_approval", "last_cursor",
                   "total_cost", "total_tokens", "max_cost", "created_at", "updated_at"]
         read_only_fields = ["play", "user", "status", "total_cost", "total_tokens", "created_at", "updated_at"]
 
@@ -29,6 +54,17 @@ class AssistantSessionSerializer(serializers.ModelSerializer):
         from .views import active_task
         task = active_task(obj)
         return task.pk if task else None
+
+    def get_waiting_task_id(self, obj):
+        from .views import waiting_task
+        task = waiting_task(obj)
+        return task.pk if task else None
+
+    def get_pending_approval(self, obj):
+        from .approvals import waiting_approval
+        approval = waiting_approval(obj)
+        return (AssistantApprovalSerializer(approval).data
+                if approval is not None else None)
 
     def get_last_cursor(self, obj):
         from . import events
@@ -50,10 +86,11 @@ class AssistantProposalSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = AssistantProposal
-        fields = ["id", "session", "message", "play", "kind", "target_asset", "target_episode", "target_scene",
-                  "target_shot", "target_character", "target_label", "base_version", "base_snapshot", "payload",
-                  "summary", "impacted_asset_ids", "impacted_summary", "status", "applied_asset", "applied_by",
-                  "applied_at", "result", "parent", "alternative_group", "alternative_label", "created_at"]
+        fields = ["id", "session", "message", "play", "change_set", "position", "kind", "target_asset",
+                  "target_episode", "target_scene", "target_shot", "target_character", "target_label",
+                  "base_version", "base_snapshot", "payload", "summary", "impacted_asset_ids",
+                  "impacted_summary", "status", "applied_asset", "applied_by", "applied_at", "result",
+                  "parent", "alternative_group", "alternative_label", "created_at"]
         read_only_fields = fields
 
     def get_target_label(self, p):
@@ -97,6 +134,37 @@ class AssistantProposalSerializer(serializers.ModelSerializer):
         from ..models import Asset
         rows = Asset.objects.filter(pk__in=p.impacted_asset_ids or []).values("asset_type").annotate(n=Count("id"))
         return {r["asset_type"]: r["n"] for r in rows}
+
+
+class AssistantChangeSetSerializer(serializers.ModelSerializer):
+    """变更集列表：轻量聚合字段；详情见 AssistantChangeSetDetailSerializer。"""
+    proposal_count = serializers.SerializerMethodField()
+    impacted_asset_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AssistantChangeSet
+        fields = ["id", "play", "session", "message", "summary", "status", "proposal_count",
+                  "impacted_asset_count", "created_at", "applied_at", "rolled_back_at"]
+        read_only_fields = fields
+
+    def get_proposal_count(self, obj):
+        annotated = getattr(obj, "proposal_count", None)
+        return annotated if annotated is not None else obj.proposals.count()
+
+    def get_impacted_asset_count(self, obj):
+        return len(obj.impacted_asset_ids or [])
+
+
+class AssistantChangeSetDetailSerializer(AssistantChangeSetSerializer):
+    proposals = serializers.SerializerMethodField()
+
+    class Meta(AssistantChangeSetSerializer.Meta):
+        fields = AssistantChangeSetSerializer.Meta.fields + ["proposals", "cost_estimate", "result"]
+        read_only_fields = fields
+
+    def get_proposals(self, obj):
+        rows = obj.proposals.order_by("position")
+        return AssistantProposalSerializer(rows, many=True, context=self.context).data
 
 
 class AssistantSkillLibrarySerializer(serializers.ModelSerializer):

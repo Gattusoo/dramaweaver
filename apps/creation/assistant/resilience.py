@@ -16,10 +16,24 @@ import time
 from django.db import OperationalError
 from django.db import transaction
 
-from . import events
+from . import events, run_journal
+from .policy import ASK, DENY, PolicyDecision, PolicyEngine, policy_fingerprint
 from .tools import SchemaValidationError, ToolError, get_tool, validate
 
 logger = logging.getLogger(__name__)
+
+
+class ToolPaused(Exception):
+    """策略 ask：审批已创建，当前轮次必须暂停等待用户决定。
+
+    只携带恢复所需的最小信息；runner 负责写 approval_required 事件并把
+    TaskRecord 置为 WAITING_APPROVAL。
+    """
+
+    def __init__(self, approval, decision):
+        super().__init__(f"tool approval required: {decision.tool}")
+        self.approval = approval
+        self.decision = decision
 
 # ── 错误分类 ────────────────────────────────────────────────────────────────
 
@@ -29,7 +43,7 @@ PERMANENT = "PERMANENT"      # 确定性业务错误：不重试
 UNKNOWN = "UNKNOWN"          # 未识别异常：保守终止，避免无限
 
 
-def _run_registry(executor, ctx, name, raw_input):
+def _run_registry(executor, ctx, name, raw_input, *, tool_use_id=None, approval=None):
     """注册表工具执行回退（registry D2/D3）。返回 (result, is_error, meta) 或 None（不存在）。
 
     沙箱超时/崩坏/输出超限（SandboxError）归 PERMANENT 不重试——确定性失败；
@@ -65,6 +79,15 @@ def _run_registry(executor, ctx, name, raw_input):
     except Exception as exc:  # noqa: BLE001
         meta["error_class"] = VALIDATION
         return {"error": f"入参校验失败：{exc}"}, True, meta
+    gate = executor._policy_gate(ctx, name, args, manifest=None,
+                                 registry_allowed=True, tool_use_id=tool_use_id,
+                                 approval=approval)
+    if gate is not None:
+        meta["policy"] = gate.to_dict()
+        if gate.effect == DENY:
+            meta["error_class"] = PERMANENT
+            return {"error": "policy_denied", "reason": gate.reason,
+                    "tool": name, "matched_rule": gate.matched_rule}, True, meta
     try:
         return registry.run_in_sandbox(record, args), False, meta
     except registry.SandboxError as exc:
@@ -199,20 +222,37 @@ def _args_summary(raw_input):
 class ToolExecutor:
     """一次轮次内复用，持有整轮全局工具尝试计数（跨多次工具调用累加）。"""
 
-    def __init__(self, budget, session_id):
+    def __init__(self, budget, session_id, *, run=None, tool_names=None,
+                 approval_available=True, enforce_policy=True):
         self.max_tool_attempts = int(budget.get("max_tool_attempts", 3))
         self.max_total = int(budget.get("max_total_tool_attempts", 0)) or \
             int(budget.get("max_tool_calls", 20)) * 2
         self.backoff_ms = int(budget.get("tool_retry_backoff_ms", 250))
         self.session_id = session_id
         self.global_attempts = 0
+        self._run = run
+        self.approval_available = bool(approval_available)
+        # 仅用于韧性层单测：生产路径始终开启，未知工具 fail-closed。
+        self.enforce_policy = bool(enforce_policy)
+        self._consumed_approvals = {}  # tool_use_id -> 已消费审批覆盖的工具名
+        profile = "default"
+        if run is not None and isinstance(getattr(run, "run_spec", None), dict):
+            config = run.run_spec.get("config") or {}
+            profile = config.get("policy_profile") or profile
+        self.policy = PolicyEngine(
+            profile,
+            fingerprint=policy_fingerprint(run=run, tool_names=tool_names),
+            tool_names=tool_names,
+        )
 
     # ── 对外入口 ────────────────────────────────────────────────────────────
-    def run(self, ctx, name, raw_input):
+    def run(self, ctx, name, raw_input, *, tool_use_id=None, approval=None):
         """执行工具 -> (result_dict, is_error, meta)。
 
-        meta: {attempts, retries, repaired, error_class, fallback_chain, terminated, stop_reason}
-        永不抛异常；所有失败都以 is_error 结果返回给模型。
+        meta: {attempts, retries, repaired, error_class, fallback_chain, terminated,
+               stop_reason, policy}
+        策略 ask 时抛出 ToolPaused（已创建审批），由 runner 收尾；
+        其余工具失败仍以 is_error 结果返回给模型。
         """
         meta = {"attempts": 0, "retries": 0, "repaired": False, "error_class": None,
                 "fallback_chain": [], "terminated": False, "stop_reason": None}
@@ -224,7 +264,8 @@ class ToolExecutor:
             if spec is None:
                 # 注册表工具回退（registry D2）：内置未命中 → 沙箱执行。
                 # 沙箱失败（超时/崩坏/超限）为 SandboxError → classify 归 PERMANENT 不重试。
-                reg = _run_registry(self, ctx, current, raw_input)
+                reg = _run_registry(self, ctx, current, raw_input,
+                                    tool_use_id=tool_use_id, approval=approval)
                 if reg is not None:
                     return reg
                 return self._terminate(meta, name, PERMANENT, "未知工具")
@@ -259,6 +300,23 @@ class ToolExecutor:
                 current = fb
                 continue
 
+            # ── 策略（每次 attempt 都检查，含 fallback 后的工具名）──
+            manifest = None
+            try:
+                from .tool_manifest import manifest_for
+                manifest = manifest_for(current)
+            except Exception:  # noqa: BLE001 — 清单读取失败按无清单处理
+                logger.exception("工具清单读取失败 tool=%s", current)
+            gate = self._policy_gate(ctx, current, args, manifest=manifest,
+                                     registry_allowed=False,
+                                     tool_use_id=tool_use_id, approval=approval)
+            if gate is not None:
+                meta["policy"] = gate.to_dict()
+                if gate.effect == DENY:
+                    meta["error_class"] = PERMANENT
+                    return {"error": "policy_denied", "reason": gate.reason,
+                            "tool": current, "matched_rule": gate.matched_rule}, True, meta
+
             # ── 执行 ──
             try:
                 with transaction.atomic():
@@ -279,6 +337,100 @@ class ToolExecutor:
                     return self._terminate(meta, name, klass, str(exc)[:300], stop=STOP_CLASS)
                 current = fb
                 continue
+
+    # ── 策略与审批 ──────────────────────────────────────────────────────────
+    def _policy_gate(self, ctx, tool_name, args, *, manifest, registry_allowed,
+                     tool_use_id, approval):
+        """策略检查；ask 时创建/复用审批并抛 ToolPaused。
+
+        返回 None 表示允许继续执行；返回 DENY 决策表示调用方应返回 policy_denied。
+        已批准的调用在这里先消费审批（执行前 CAS），失败不回到 APPROVED。
+        """
+        from . import approvals as approval_service
+        if not self.enforce_policy:
+            return None
+        user = getattr(ctx, "user", None) or getattr(ctx.session, "user", None)
+        decision = self.policy.decide(
+            tool_name, args, manifest=manifest, user=user,
+            context={"run": self._run, "registry_allowed": registry_allowed})
+        matching_approval = (approval is not None
+                             and approval.tool_use_id == tool_use_id
+                             and approval.tool_name == tool_name)
+        if decision.effect not in (ASK, DENY):
+            # 已有审批但策略现在允许：原工具仍先消费，防止恢复时重复执行。
+            if matching_approval and approval.status == "APPROVED":
+                denied = self._approval_context_deny(approval, decision)
+                if denied is not None:
+                    return denied
+                approval_service.consume(
+                    approval, tool_use_id=tool_use_id,
+                    args_hash=run_journal.tool_args_hash(tool_name, args),
+                    policy_fingerprint=decision.policy_fingerprint)
+                self._consumed_approvals[tool_use_id] = tool_name
+            elif matching_approval and approval.status == "REJECTED":
+                raise approval_service.ApprovalInvalid(
+                    "审批已拒绝", code="approval_rejected")
+            return None
+        if decision.effect == DENY:
+            return decision
+
+        # ask：若本次是恢复已批准的调用，只允许原工具名 + 原参数 + 原策略。
+        consumed_tool = self._consumed_approvals.get(tool_use_id)
+        if consumed_tool:
+            # 一次授权只尝试一次：消费后在重试/降级路径再次经过策略 → 拒绝。
+            return self._policy_deny(tool_name, "approval_consumed", decision)
+        if approval is not None and approval.tool_use_id == tool_use_id:
+            if approval.tool_name != tool_name:
+                return self._policy_deny(
+                    tool_name, "approval_tool_mismatch", decision)
+            if approval.status == "APPROVED":
+                denied = self._approval_context_deny(approval, decision)
+                if denied is not None:
+                    return denied
+                approval_service.consume(
+                    approval, tool_use_id=tool_use_id,
+                    args_hash=run_journal.tool_args_hash(tool_name, args),
+                    policy_fingerprint=decision.policy_fingerprint)
+                self._consumed_approvals[tool_use_id] = tool_name
+                return None
+            if approval.status == "REJECTED":
+                raise approval_service.ApprovalInvalid(
+                    "审批已拒绝", code="approval_rejected")
+            raise approval_service.ApprovalInvalid(
+                "审批已不可用", code="approval_not_pending")
+
+        # 无交互通道：ask 直接 deny，不创建 15 分钟 pending。
+        if not self.approval_available:
+            return self._policy_deny(
+                tool_name, "approval_unavailable", decision)
+
+        effect = "write" if decision.matched_rule == "skill_tools_code" \
+            else (manifest.effect if manifest is not None else "write")
+        approval = approval_service.create_approval(
+            self._run, ctx.session, getattr(ctx, "message", None),
+            tool_use_id=tool_use_id or "", tool_name=tool_name, args=args,
+            decision=decision, effect=effect)
+        raise ToolPaused(approval, decision)
+
+    @staticmethod
+    def _approval_context_deny(approval, decision):
+        """执行前复核 payer/play/权限/预算；失效审批作废并返回 deny。"""
+        from . import approvals as approval_service
+        ok, reason = approval_service.validate_context(approval)
+        if ok:
+            return None
+        approval_service.cancel_approval(
+            approval, reason=f"执行前审批上下文变化：{reason}")
+        return ToolExecutor._policy_deny(
+            decision.tool, "approval_invalidated", decision)
+
+    @staticmethod
+    def _policy_deny(tool_name, reason, decision):
+        return PolicyDecision(
+            effect=DENY, stage=decision.stage, reason=reason,
+            risk="critical", requires_confirmation=True, tool=tool_name,
+            matched_rule="approval_binding",
+            policy_fingerprint=decision.policy_fingerprint)
 
     # ── 内部 ────────────────────────────────────────────────────────────────
     def _validate(self, spec, raw_input):

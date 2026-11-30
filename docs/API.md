@@ -540,22 +540,24 @@ Provider 健康看板：
 ### 会话 `/api/assistant/sessions/`
 - 仅创建者可读写，admin 可读；创建与发消息需对该短剧有写权限（viewer `403`）
 - `POST /` `{play_id, title?}` → `201`；`GET /?play=` 列表
-- `GET /{id}/` → 会话字段 + `messages`（content blocks）+ `running_task_id` + `last_cursor`。刷新页面后用 `last_cursor` 继续订阅事件
-- 字段：`id, play, user, title, status, running_task_id, total_cost, total_tokens, created_at, updated_at`
+- `GET /{id}/` → 会话字段 + `messages`（content blocks）+ `running_task_id` / `waiting_task_id` + `pending_approval` + `last_cursor`。刷新页面后用 `last_cursor` 继续订阅事件
+- 字段：`id, play, user, title, status, running_task_id, waiting_task_id, pending_approval, total_cost, total_tokens, created_at, updated_at`
+- 等待审批的轮次不算运行中：`running_task_id=null`、`waiting_task_id` 指向该轮、`pending_approval` 为待审批摘要（含 `expires_at`、`can_decide`）
 
 #### POST /api/assistant/sessions/{id}/messages/
 `{text}` → `202` `{task_record_id, cursor, seq}`
-- 上一轮未结束 → `409`；会话费用达 `max_cost` → `409` `{code: "budget_exceeded"}`；超过 10 条/分钟 → `429`
+- 上一轮未结束 → `409`；**等待审批** → `409 {reason: "approval_pending", approval_id, task_record_id, expires_at}`，不创建新轮次；会话费用达 `max_cost` → `409 {reason: "budget_exceeded"}`；超过 10 条/分钟 → `429`
 - 计费派发闸（`ENABLE_BILLING_HOLD=true` 时）：钱包余额不足 → `402` `{reason: "insufficient_points"}`；并发槽位满 → `409` `{reason: "quota_exceeded"}`。local 模式闸短路，不返回这两个错误。collaborate 端点同语义。
 
 #### GET /api/assistant/sessions/{id}/events/?cursor=&wait=
 长轮询，`wait` 最多 25 秒 → `{events: [{id, type, data, ts}], cursor}`。下一次请求带上返回的 `cursor`。
-`type` ∈ `message | tool_call | tool_result | proposal | span | eval | tool_error | error | budget_exceeded | cancelled | done`，每轮以 `done` 结束。
+`type` ∈ `message | tool_call | tool_result | approval_required | approval_decided | approval_expired | proposal | span | eval | tool_error | error | budget_exceeded | cancelled | done`，每轮以 `done` 结束。
+等待审批时本轮不发送 `done`；批准/拒绝后恢复，审批过期则任务失败并发送 `approval_expired` + `done`。
 其中 `span`（model_call/tool_call 关键 span，含 usage/cost 与韧性画像）、`eval`（eval 钩子结果）、`tool_error`（工具确定性终止，含 error_class/stop_reason）为可观测性事件，前端可忽略而不影响核心对话流。
 事件流保留 24 小时，持久数据以 `messages` 为准。未配置 Redis 时事件流为进程内实现，仅在 Celery eager（同进程）模式下可跨请求推送。
 
 #### POST /api/assistant/sessions/{id}/cancel/
-取消运行中的轮次 → `200`；没有运行中的轮次 → `409`。循环在下一次迭代前退出。
+取消运行中或等待审批的轮次 → `200 {task_record_id, status, cancelled_approvals}`；没有可取消的轮次 → `409`。循环在下一次迭代前退出；未消费的 `PENDING/APPROVED` 审批转为 `CANCELLED`，不会执行。
 
 #### POST /api/assistant/sessions/{id}/compact/
 `{instructions?}`（≤1000 字，聚焦摘要重点）→ `200` `{summary, first_kept_entry_id, tokens_before, compacted, details}`
@@ -579,7 +581,94 @@ Provider 健康看板：
 - `tool_call` 的 `attributes` 含 `attempts / retries / repaired / error_class / fallback_chain`（韧性层画像）
 - 轮次未结束或尚未产出 trace → `200` `{task_record_id, status}`（无 `trace`，不视为错误）
 
-### 工具（29 个）
+#### GET /api/assistant/runs/{run_id}/（P1-2 第一阶段：运行摘要）
+一轮运行的**用户可读摘要**。RunSpec 持久化在 `AssistantRun`，不写 `TaskRecord.input_summary`。
+- 读权限：短剧 active 成员可读摘要；非成员 `404`
+- `diagnostics`（原始 `run_spec` / `run_spec_hash` / `trace_id`）仅会话所有者或平台管理员可见
+
+```json
+{
+  "run_id": 12,
+  "task_record_id": 34,
+  "session_id": 5,
+  "play_id": 2,
+  "status": "FAILED",
+  "status_display": "失败",
+  "outcome": "error",
+  "headline": "本轮失败",
+  "mode": "single",
+  "roles": [],
+  "model": "Claude Sonnet",
+  "models": ["Claude Sonnet"],
+  "skills": ["剧本结构"],
+  "tools": {"names": ["get_outline", "propose_shot_edit"], "count": 2,
+            "used": ["get_outline"], "used_count": 1},
+  "duration_ms": 15400,
+  "cost": "0.420000",
+  "failure": {"message": "模型调用超时", "recoverable": false},
+  "recovery": {"state": "unavailable"},
+  "run_spec": {"available": true, "truncated": false},
+  "created_at": "2026-11-30T04:00:00+00:00",
+  "finished_at": "2026-11-30T04:00:15+00:00"
+}
+```
+- `mode ∈ single | collaboration`；协作轮 `roles` 为实际参与的 Agent 角色，`tools.names` 为空（不冒充单 Agent 工具面）
+- `recovery.state ∈ not_required | not_applicable | unavailable | required | missing_run_spec`
+- `run_spec.available=false` 表示本轮契约构建/落库失败（轮次仍正常完成）；`truncated=true` 表示超过 8 KB 丢弃了技能明细
+- 模型优先取 trace 中实际调用的模型并映射为显示名；无 trace 时回退 RunSpec 的选中模型
+- `journal = {last_seq, events, snapshot_last_seq?, snapshot_updated_at?}`：本 run 的事件序号水位与快照覆盖位置
+- `diagnostics` 另含 `lease = {owner, expires_at, epoch}` 与 `snapshot = {last_seq, state, context_digest, plan_digest}`（仅 owner/admin）
+
+#### GET /api/assistant/runs/{run_id}/events/?after_seq=&limit=（P1-2 第二阶段：事件重放）
+按 `seq` 读取游标之后的事件，断线重连的权威来源。
+- 权限：仅**会话所有者或平台管理员**；短剧其他成员 `403`，非成员 `404`
+- `after_seq` 默认 0；`limit` 默认 200、上限 1000
+- 响应：`{run_id, events: [{seq, type, payload, schema_version, created_at}], last_seq, next_after_seq, has_more}`
+- 事件 `type ∈ run_started | model_delta | tool_call | tool_result | approval_required | approval_decided | approval_consumed | plan_updated | compaction | run_finished | run_failed | run_cancelled | recovery_required`
+- payload 按事件类型白名单脱敏（不落 prompt/模型输出正文）；单事件超过 64 KB 截断并标记 `payload.truncated=true`
+- 实时流只是加速器：会话事件流额外推送 `run_event = {run_id, seq, type}` 轻量信封，推送失败不影响日志
+
+#### GET /api/assistant/runs/{run_id}/stream/?after_seq=&wait=（SSE）
+`text/event-stream`，按 `after_seq` 续推；每条事件带 `id: {seq}`，`data` 为事件 JSON；结束（run 终态或 `wait` 到期，默认 25 秒、上限 25）发送 `event: end`。重连传最后收到的 `seq` 即可做到不丢不重。
+
+#### POST /api/assistant/runs/{run_id}/resume/（P1-2 第二阶段：恢复）
+仅会话所有者或平台管理员。先做 RunSpec **全量配置兼容性**校验，再加载快照并重放事件：
+- `202 {ok: true, dispatched, lease_epoch, replayed_from_seq, last_seq, safe_retry_tools}`：`TaskRecord` 重置为 `PENDING` 并重新派发；`safe_retry_tools` 为可安全重试的只读工具
+- `202 {ok: true, dispatched: false, reason: "waiting_approval", approval_id}`：仍有 `PENDING` 审批，不派发（等待用户批准/拒绝）
+- `409 {ok: false, reason}`：
+  - `running`（租约未过期，另一 worker 仍持有）
+  - `not_resumable`（SUCCESS/CANCELLED 等终态）
+  - `missing_run_spec` / `spec_build_failed`（无法校验，转 `RECOVERY_REQUIRED`）
+  - `incompatible`（`changes` 列出变化的配置字段，转 `RECOVERY_REQUIRED`）
+  - `unknown_tool_result`（有副作用工具已调用但结果未记录，`tools` 列出工具名；**不自动重试**）
+  - `approval_missing`（停在等待态但既无待决审批也无已决审批）
+  - `approval_expired`（审批已过期/取消，不得借恢复窗口重新补建同调用审批）
+- **审批恢复**：`PENDING` 不派发；`APPROVED/REJECTED` 派发并只执行被批准的 `tool_use_id`（执行前 CAS `APPROVED → CONSUMED`，失败不复用）；无审批记录的 `confirmation_stage=execution` 调用重算 policy：`ask` 补建 `PENDING` 并等待，`deny` 写 `policy_denied` 结果，其余转 `RECOVERY_REQUIRED`，**绝不走 idempotent safe retry**；已消费但无结果的调用视为执行状态未知，转 `RECOVERY_REQUIRED`
+- 已完成副作用工具按 `(run, 工具名, 参数哈希)` 复用日志结果，不重复执行；只读工具结果未知时可安全重试
+- 事件按 30 天保留（`ASSISTANT_RUN_EVENT_RETENTION_DAYS`）；只清理终态 run 的过期事件，快照与运行摘要保留
+
+#### GET /api/assistant/runs/{run_id}/approvals/?status=（P1-1 执行审批）
+该运行的审批列表 `{run_id, approvals: [...]}`；`status ∈ PENDING|APPROVED|REJECTED|EXPIRED|CONSUMED|CANCELLED`。短剧 active 成员可只读查看。
+
+### 执行审批 `/api/assistant/approvals/`（P1-1）
+策略判定 `ask` 时创建 `AssistantApproval`，绑定 `(run_id, tool_use_id)`、校验后参数 hash、策略指纹、付款方与过期时间（`ASSISTANT_APPROVAL_TTL_SECONDS`，默认 900 秒）。执行审批永不自动批准；`trust` 只影响内容提案。
+
+- `GET /?status=pending&session=&run=&play=` → 分页列表。短剧成员可只读查看，`can_decide` 仅付款方且状态为 `PENDING` 时为 `true`
+- `GET /{id}/` → 审批详情；非短剧成员 `404`
+- `POST /{id}/approve/` `{expected_args_hash?, reason?}` → `200 {approval, resume}`；只允许 `payer_id`（BYO 下为 `session.user`）调用，其他成员/管理员 `403 {reason: "approval_payer_mismatch"}`。`expected_args_hash` 不匹配 → `409 approval_invalidated`
+- `POST /{id}/reject/` `{reason?}` → `200 {approval, resume}`；拒绝会恢复本轮，模型收到 `approval_rejected` + 拒绝理由，可调整后继续
+- 审批后立即尝试恢复运行；`resume` 为恢复结果（`dispatched` / `reason`），恢复失败不回滚审批决定
+- 错误码（`reason`）：`approval_expired`、`approval_consumed`、`approval_not_pending`、`approval_policy_changed`、`approval_invalidated`、`approval_payer_mismatch`、`approval_pending`（均为 `409`，payer 不匹配为 `403`）
+- 状态：`PENDING → APPROVED/REJECTED/EXPIRED/CANCELLED`；`APPROVED → CONSUMED/CANCELLED`。`EXPIRED/CANCELLED` 不执行；`CONSUMED` 不可重放
+- 参数/策略指纹/payer/play/写权限/预算在决策与执行前复核；不一致时审批作废（`CANCELLED`），不执行
+- 无交互通道（`ASSISTANT_APPROVAL_MODE != interactive` 或 `input_summary.unattended/trigger`）时 `ask` 直接 deny `approval_unavailable`，不创建 pending
+- 过期清扫：shared 可调度 `shortplay.assistant.expire_stale_approvals`（或直接调用 `approvals.expire_stale`）；local/各入口惰性判定。过期后任务 `FAILED`、审批 `EXPIRED`、工具不执行
+- 部署级硬拒绝：`ASSISTANT_POLICY_DENY_TOOLS`（逗号分隔）；`web_fetch` 仅允许 `WEB_FETCH_ALLOWED_HOSTS` 精确 host
+
+#### POST /api/assistant/sessions/{id}/messages/ 的幂等提交
+请求体可带 `idempotency_key`（1-160 字符）：同一会话内相同键重复提交返回 `202 {duplicate: true, task_record_id, run_id, seq}`，不创建新轮次。`collaborate` 同样支持。
+
+### 工具（默认 32 个；开关相关工具按开启追加）
 | 类别 | 工具 |
 |---|---|
 | 查询 | `get_play_overview` `get_outline` `get_episode_script` `get_scene` `get_shot` `get_characters` `search_asset_library` `get_task_status` `get_cost_summary` |
@@ -594,13 +683,30 @@ Provider 健康看板：
 | 记忆 | `memory_read` `memory_save`（带 revision）；`memory_record_save` `memory_record_search`（结构化条目，开关 `ENABLE_LAYERED_MEMORY` 开启时） |
 | 灵感库 | `inspiration_save` `inspiration_search` `inspiration_recommend`（Phase 3.5.1，开关 `ENABLE_INSPIRATION_LIBRARY` 开启时；关闭时零暴露） |
 | 多方案 | `propose_multiple`（Phase 2.4.2，开关 `ENABLE_MULTI_PROPOSAL` 开启时一次生成 ≤3 个风格差异方案、落同一备选组提案；竞争开关 `ENABLE_AGENT_COMPETITION` 同开时每方案 critic 审稿打分，**组内最高分**者带 `payload.confidence`（/100），供渐进自主判定，其余方案不带分不自动应用） |
+| 原子变更集 | `propose_change_set`（开关 `ENABLE_CHANGE_SETS` 开启时；`{operations: [{kind, args}], summary}`，2-20 条，整组一次审批、全有或全无；`GENERATION` 固定最后执行） |
+
+#### Harness 工具清单与 profile（P0-1）
+
+40 个内置工具均有不可变 `ToolManifest`（category/risk/effect/requires_confirmation/
+idempotent/reversible/cost_hint/timeout_s/profile_tags/version）；未知工具不猜清单，
+`manifest_hash` 与名称顺序无关。该层默认不改变工具面：
+
+- `ENABLE_HARNESS_TOOL_PROFILES=false`（默认）：工具面与改造前完全一致。
+- 开启后按 `HARNESS_TOOL_PROFILE` 过滤，可选 `chat / script / storyboard / generation / review / admin`；
+  默认 `admin`。未知 profile fail-closed 为空工具面。
+- profile 白名单只覆盖内置工具；注册表动态工具暂无清单，开启过滤后按未知工具排除
+  （P1-3 接入注册表清单后再恢复）。
+- `chat` 只读+交互；`script` 只读+提案；`storyboard` 只读+提案+图像分析；
+  `generation` 只读+生成；`review` 只读+审查；`admin` 全部。
 
 事件 `type` 另有 `question`：`data = {tool_use_id, questions: [{id, prompt, type: text|single|multi, options?, required?}]}`。收到后本轮以 `done {outcome: "awaiting_user"}` 结束，用户回答作为下一条普通消息发送。
 
 ### 提案 `/api/assistant/proposals/`
 - 短剧成员可见；`GET /?play=&session=&status=`
-- 字段：`id, session, message, play, kind, target_asset, target_episode, target_scene, target_shot, target_character, target_label, base_version, base_snapshot, payload, summary, impacted_asset_ids, impacted_summary, status, applied_asset, applied_by, applied_at, result, created_at`
-- `kind` ∈ `OUTLINE | EPISODE_SCRIPT | SCENE | SHOT | SHOT_CREATE | SHOT_DELETE | SCENE_CREATE | CHARACTER_EDIT | CHARACTER_CREATE | GENERATION`；`status` ∈ `PENDING | APPLIED | DISCARDED | STALE`
+- 字段：`id, session, message, play, change_set, position, kind, target_asset, target_episode, target_scene, target_shot, target_character, target_label, base_version, base_snapshot, payload, summary, impacted_asset_ids, impacted_summary, status, applied_asset, applied_by, applied_at, result, created_at`
+- `kind` ∈ `OUTLINE | EPISODE_SCRIPT | SCENE | SHOT | SHOT_CREATE | SHOT_DELETE | SCENE_CREATE | CHARACTER_EDIT | CHARACTER_CREATE | GENERATION | STORY_ASSET`；`status` ∈ `PENDING | APPLIED | DISCARDED | STALE | ROLLED_BACK`
+- `change_set / position`：属于原子变更集时的组 id 与组内顺序；`GET /api/assistant/proposals/` 默认不列出子提案（`?include_change_set=true` 可包含），详情/单提案操作仍可定位
+- 变更集子提案不可通过单提案 apply/discard 端点绕过：`409`，提示通过变更集操作
 - `result`：apply 后的结果。`SHOT_CREATE` → `{shot_id, shot_number}`；`SCENE_CREATE` → `{scene_id, scene_number}`；`CHARACTER_CREATE` → `{character_id}`；`SHOT_DELETE` → `{deleted_shot_number}`；`GENERATION` → `{task_record_ids}`
 - `GENERATION` 的 `payload = {action, target_id, estimated_tasks}`，`estimated_tasks` 为预计派发任务数（每镜头图片 1 + 有对白时配音 1；预览 1）
 - `payload.confidence`（0-1，可空）：多方案竞争择优分数换算，唯一确定性置信度来源——仅在渐进自主判定中消费
@@ -644,6 +750,44 @@ Provider 健康看板：
 
 #### POST /api/assistant/proposals/{id}/discard/
 → `200`；无写权限 `403`；非 PENDING `409`
+
+### 原子变更集 `/api/assistant/change-sets/`（开关 `ENABLE_CHANGE_SETS` 默认关闭）
+
+把一个创作意图下的多条提案装进一个事务组：一次预览、一次审批、全有或全无、可回滚。
+开关只控制 agent 工具面与 prompt 提示；REST 始终可读写已有变更集（受短剧成员权限约束）。
+
+- `GET /?play=&session=&status=` → 分页列表；字段 `id, play, session, message, summary, status, proposal_count, impacted_asset_count, created_at, applied_at, rolled_back_at`
+- `GET /{id}/` → 详情，额外 `proposals`（按 `position` 排序）、`cost_estimate`、`result`
+- `GET /{id}/preview/` → `{proposals: [proposal_preview + position], diff, impacted_asset_ids, cost_estimate, problems}`
+- `POST /{id}/apply/ {redo?: bool}` → `200` 变更集
+- `POST /{id}/discard/` → `200`
+- `POST /{id}/rollback/` → `200`
+- `POST /{id}/inverse/` → `200` 新建的反向变更集（`PENDING`）
+
+状态：`PENDING | APPLIED | DISCARDED | ROLLED_BACK | STALE`。2-20 条操作；`GENERATION` 固定排在内容之后执行。
+创建为单事务：任一操作非法 → `400`，不留下提案/变更集，也不会把旧 PENDING 提案误标 `STALE`。
+仅拒绝真矛盾：同一镜头删+改、同一字段被多条操作重复修改、插入锚点被删、同场景多插入；允许同场景删一个镜头 + 改另一个镜头。
+
+错误契约（业务错误均带 `code`）：
+- `400 invalid` / `400 conflict`（创建时真矛盾；`problems` 可带冲突项）
+- `403 forbidden`：只读成员写操作
+- `404 not_found`：非成员或变更集不存在
+- `409 conflict`：状态不允许、组内任一子提案 stale/非 PENDING、回滚被阻止
+  - stale 应用：变更集及全部仍 PENDING 的子提案置 `STALE`，数据零变化
+  - 回滚被阻止：`{detail, code, blockers: [{proposal_id, kind, target, reason}], inverse_available: true}`，不做部分回滚
+- 应用运行时异常：整组事务回滚，变更集保持 `PENDING`
+
+`GENERATION` 与内容同事务创建 TaskRecord（`defer_send`），提交后才发送；异步任务失败不回滚内容，任务状态仍走既有查询/重试入口。
+回滚在点击时按目标当前状态判定：目标字段/文本未再变化、无下游素材/引用且结构可恢复才原地撤销；
+文本回滚新建版本（`metadata.source=assistant_rollback`），不删除已应用版本。`GENERATION` 已产生费用，不能直接撤销。
+`inverse` 为被阻止的回滚生成一个普通 `PENDING` 反向变更集（字段/文本反向编辑、删镜头→按快照重建、新增镜头→删除），用户预览后再审批；新增场景/角色、新增设定与生成请求没有反向工具，会在 `result.skipped` 中说明。
+
+前端消费清单：
+- 列表/详情：一张变更集卡片；`proposal_count / impacted_asset_count / status` 用于摘要，详情按 `position` 展示子提案。
+- 预览：用 `preview.proposals[].before/after/diff/cost_estimate` 渲染逐项差异，`problems` 非空时禁用 apply 并展示原因。
+- apply / discard / rollback：按钮对应 `POST .../apply|discard|rollback/`；`409` 时读取 `problems` 或 `blockers`，回滚按钮保持可见，`inverse_available=true` 时展示"生成反向变更集"入口。
+- 子提案默认不出现在 `/api/assistant/proposals/` 列表；不要把它们渲染成独立卡片。
+- 生成项：应用后从 `result.generation[].task_record_ids` 链接任务状态；异步失败不回滚内容，仍按任务失败展示。
 
 ### 灵感库 `/api/inspirations/`（Phase 3.5.1）
 

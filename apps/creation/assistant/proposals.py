@@ -5,6 +5,8 @@ agent 只能经 create_proposal 生成提案；真正落库只发生在用户调
 """
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from django.db import transaction
 from django.utils import timezone
@@ -14,7 +16,9 @@ from ..models import (
     ReviewDecision, ReviewLog, ReviewPoint, Scene, Shot, TimeOfDay,
 )
 from ..permissions import can_write_play
-from .models import AssistantProposal, ProposalKind, ProposalStatus
+from .models import (
+    AssistantChangeSet, AssistantProposal, ChangeSetStatus, ProposalKind, ProposalStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,19 @@ _NO_REDO = {K.OUTLINE: "大纲提案不支持同时重做：重新生成全部�
             K.SHOT_DELETE: "删除镜头的提案不支持重做",
             K.GENERATION: "生成请求本身即会派发任务，不需要 redo"}
 MAX_IMPACTED = 500
+
+# 变更集创建期间由 change_sets.create_change_set 设置：组内提案自动归属变更集，
+# 且一律跳过渐进自主自动应用（整组只走一次人工审批）。
+_CURRENT_CHANGE_SET = ContextVar("assistant_current_change_set", default=None)
+
+
+@contextmanager
+def current_change_set(change_set):
+    token = _CURRENT_CHANGE_SET.set(change_set)
+    try:
+        yield change_set
+    finally:
+        _CURRENT_CHANGE_SET.reset(token)
 
 
 def shot_ids(scene):
@@ -142,13 +159,20 @@ def impacted_assets(play, kind, *, episode=None, scene=None, shot=None, characte
 
 def create_proposal(session, message, kind, *, payload, summary, base_version=None, base_snapshot=None,
                     target_asset=None, episode=None, scene=None, shot=None, character=None,
-                    parent=None, alternative_group=None, alternative_label="", stale_siblings=True):
+                    parent=None, alternative_group=None, alternative_label="", stale_siblings=True,
+                    change_set=None, position=None, auto_approve=True):
     """创建 PENDING 提案；同一目标已有的 PENDING 提案标记为 STALE。
 
     Phase 2.4：alternative_group 相同表示同一组备选方案（多方案生成）；
     stale_siblings=False 时保留同组其它 PENDING 备选，使多方案可以并存待选。
+
+    变更集：create_change_set 通过 current_change_set 上下文让组内提案自动归属，
+    组内提案不再走渐进自主自动应用（auto_approve 强制 False）。
     """
     play = session.play
+    change_set = change_set if change_set is not None else _CURRENT_CHANGE_SET.get()
+    if change_set is not None and position is None:
+        position = change_set.proposals.count()
     proposal = AssistantProposal(
         session=session, message=message, play=play, kind=kind, payload=payload, summary=summary,
         base_version=base_version, base_snapshot=base_snapshot or {}, target_asset=target_asset,
@@ -156,6 +180,7 @@ def create_proposal(session, message, kind, *, payload, summary, base_version=No
         impacted_asset_ids=impacted_assets(play, kind, episode=episode, scene=scene, shot=shot,
                                            character=character),
         parent=parent, alternative_group=alternative_group, alternative_label=alternative_label,
+        change_set=change_set, position=position or 0,
     )
     with transaction.atomic():
         pending = AssistantProposal.objects.filter(
@@ -164,28 +189,47 @@ def create_proposal(session, message, kind, *, payload, summary, base_version=No
         if not stale_siblings and alternative_group is not None:
             # 同组备选互相保留；组外的旧提案仍失效
             pending = pending.exclude(alternative_group=alternative_group)
+        if change_set is not None:
+            # 同一变更集内部允许对同一目标做互不重叠的字段编辑：
+            # 创建阶段不互失效，冲突由 proposal_ops.reject_conflicts 统一判定。
+            pending = pending.exclude(change_set=change_set)
+        # 旧提案失效时，其所属的待审批变更集也一并失效，避免"组仍待审批但成员已过期"
+        stale_set_ids = list(pending.filter(change_set__status=ChangeSetStatus.PENDING)
+                             .values_list("change_set_id", flat=True).distinct())
         pending.update(status=ProposalStatus.STALE)
+        if stale_set_ids:
+            AssistantChangeSet.objects.filter(
+                pk__in=stale_set_ids, status=ChangeSetStatus.PENDING,
+            ).update(status=ChangeSetStatus.STALE)
+            AssistantProposal.objects.filter(
+                change_set_id__in=stale_set_ids, status=ProposalStatus.PENDING,
+            ).update(status=ProposalStatus.STALE)
         proposal.save()
     # 渐进自主（主计划 3.2.6 / design D3）：高信任用户的高置信度非删除类提案
     # 创建即自动应用（复用 apply_proposal 全部校验；失败降级 PENDING）。
     # 开关关闭时 should_auto_approve 恒 False，行为与建设前一致。
-    try:
-        from .trust import should_auto_approve
-        if should_auto_approve(session.user, proposal):
-            try:
-                return apply_proposal(proposal.pk, session.user, auto_applied=True)
-            except ProposalError:
-                # 状态门禁/过期拒绝：降级 PENDING 待用户确认，不丢提案
-                pass
-    except Exception:  # noqa: BLE001 — 自动批准失败不影响提案创建
-        pass
+    if auto_approve and change_set is None:
+        try:
+            from .trust import should_auto_approve
+            if should_auto_approve(session.user, proposal):
+                try:
+                    return apply_proposal(proposal.pk, session.user, auto_applied=True)
+                except ProposalError:
+                    # 状态门禁/过期拒绝：降级 PENDING 待用户确认，不丢提案
+                    pass
+        except Exception:  # noqa: BLE001 — 自动批准失败不影响提案创建
+            pass
     return proposal
 
 
 # ── 过期判定 ────────────────────────────────────────────────────────────────
 
-def stale_reason(proposal):
-    """目标在提案生成后被修改则返回原因，否则 None。"""
+def stale_reason(proposal, for_set=False):
+    """目标在提案生成后被修改则返回原因，否则 None。
+
+    for_set=True：变更集预检。组内结构操作会改变 shot_ids/scene_ids，但稳定 ID
+    定位的成员仍然有效，因此忽略这些列表，只校验目标 ID 与字段快照。
+    """
     kind = proposal.kind
     if kind in (ProposalKind.OUTLINE, ProposalKind.EPISODE_SCRIPT):
         # 改编提案（adapt payload）：不是对既有文本的编辑，无目标文本可比对；
@@ -208,10 +252,20 @@ def stale_reason(proposal):
         return None
     snap = proposal.base_snapshot
     if kind == K.SHOT_CREATE:
-        if proposal.target_scene_id is None:
+        scene = proposal.target_scene
+        if scene is None:
             return "目标场景已被删除"
-        return "场景内镜头已变化" if shot_ids(proposal.target_scene) != snap.get("shot_ids") else None
+        if for_set:
+            after = int(proposal.payload.get("after_shot_number") or 0)
+            if after and not Shot.objects.filter(scene=scene, shot_number=after).exists():
+                return "插入锚点镜头已被删除"
+            return None
+        return "场景内镜头已变化" if shot_ids(scene) != snap.get("shot_ids") else None
     if kind == K.SCENE_CREATE:
+        if proposal.target_episode_id is None:
+            return "目标分集已被删除"
+        if for_set:
+            return None
         return "分集内场景已变化" if scene_ids(proposal.target_episode) != snap.get("scene_ids") else None
     if kind == K.CHARACTER_CREATE:
         exists = proposal.play.characters.filter(name=proposal.payload.get("name")).exists()
@@ -243,7 +297,10 @@ def stale_reason(proposal):
     if obj is None:
         return "目标已被删除"
     if kind == K.SHOT_DELETE:
-        if shot_ids(obj.scene) != snap.get("shot_ids") or snapshot(obj, snap.get("fields", {})) != snap.get("fields"):
+        fields = snap.get("fields", {})
+        if snapshot(obj, fields) != fields:
+            return "镜头字段已变化"
+        if not for_set and shot_ids(obj.scene) != snap.get("shot_ids"):
             return "镜头或场景结构已变化"
         return None
     if snapshot(obj, snap.keys()) != snap:
@@ -516,22 +573,27 @@ def _dispatch_generation(proposal):
     proposal.result = {"task_record_ids": [r.pk for r in records]}
 
 
-def apply_proposal(proposal_id, user, redo=False, keep_alternatives=False, auto_applied=False):
+def apply_proposal(proposal_id, user, redo=False, keep_alternatives=False, auto_applied=False,
+                   via_change_set=False):
     """D6：权限 → 状态门禁 → 过期判定 → 新版本 + 结构化字段 → 旧提案 STALE → ReviewLog → 可选 redo。
 
     keep_alternatives=True 时不把同组备选（alternative_group 相同）一并置 STALE
     （Phase 2.4：apply_selected 的 discard_others=False 路径依赖此语义）。
+    via_change_set=True 仅供 change_sets.apply_change_set 使用：放行归属守卫，
+    并用 for_set=True 的过期判定忽略组内结构操作引起的列表变化。
     返回 proposal。错误抛 ProposalForbidden(403) / ProposalInvalid(400) / ProposalError(409)。
     """
     stale = None
     with transaction.atomic():
         proposal = AssistantProposal.objects.select_for_update().select_related(
-            "target_episode", "target_scene__episode", "target_shot__scene__episode",
+            "change_set", "target_episode", "target_scene__episode", "target_shot__scene__episode",
         ).get(pk=proposal_id)
         play = Play.objects.select_for_update().get(pk=proposal.play_id)
         proposal.play = play
         if not can_write_play(user, play):
             raise ProposalForbidden("无权修改该短剧")
+        if proposal.change_set_id and not via_change_set:
+            raise ProposalError("该提案属于变更集，请通过变更集操作")
         if redo and proposal.kind in _NO_REDO:
             raise ProposalInvalid(_NO_REDO[proposal.kind])
         if proposal.status != ProposalStatus.PENDING:
@@ -542,7 +604,7 @@ def apply_proposal(proposal_id, user, redo=False, keep_alternatives=False, auto_
             raise ProposalError(f"短剧当前状态为 {play.status}，需在审核暂停或完成状态下应用")
         if is_preview and preview_busy(proposal.target_episode):
             raise ProposalError("该集已有进行中的预览任务")
-        stale = stale_reason(proposal)
+        stale = stale_reason(proposal, for_set=via_change_set)
         if stale:
             # 先提交 STALE 标记再抛错（在事务内抛错会回滚该标记）
             proposal.status = ProposalStatus.STALE
@@ -563,7 +625,19 @@ def apply_proposal(proposal_id, user, redo=False, keep_alternatives=False, auto_
             if keep_alternatives and proposal.alternative_group is not None:
                 # 保留同组其余备选（调用方自行决定去留）
                 pending = pending.exclude(alternative_group=proposal.alternative_group)
+            if via_change_set and proposal.change_set_id:
+                # 组内其它成员是本轮待应用对象，不能因同一目标而互相失效
+                pending = pending.exclude(change_set_id=proposal.change_set_id)
+            stale_set_ids = list(pending.filter(change_set__status=ChangeSetStatus.PENDING)
+                                 .values_list("change_set_id", flat=True).distinct())
             pending.update(status=ProposalStatus.STALE)
+            if stale_set_ids:
+                AssistantChangeSet.objects.filter(
+                    pk__in=stale_set_ids, status=ChangeSetStatus.PENDING,
+                ).update(status=ChangeSetStatus.STALE)
+                AssistantProposal.objects.filter(
+                    change_set_id__in=stale_set_ids, status=ProposalStatus.PENDING,
+                ).update(status=ProposalStatus.STALE)
             proposal.status = ProposalStatus.APPLIED
             proposal.applied_asset = asset
             proposal.applied_by = user
@@ -682,11 +756,14 @@ def apply_selected(proposal_id, user, *, discard_others=True, redo=False):
     return result
 
 
-def discard_proposal(proposal_id, user):
+def discard_proposal(proposal_id, user, via_change_set=False):
     with transaction.atomic():
-        proposal = AssistantProposal.objects.select_for_update().select_related("play").get(pk=proposal_id)
+        proposal = AssistantProposal.objects.select_for_update().select_related(
+            "play", "change_set").get(pk=proposal_id)
         if not can_write_play(user, proposal.play):
             raise ProposalForbidden("无权修改该短剧")
+        if proposal.change_set_id and not via_change_set:
+            raise ProposalError("该提案属于变更集，请通过变更集操作")
         if proposal.status != ProposalStatus.PENDING:
             raise ProposalError(f"提案状态为 {proposal.status}，不能丢弃")
         proposal.status = ProposalStatus.DISCARDED

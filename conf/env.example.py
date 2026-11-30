@@ -101,6 +101,9 @@ ENABLE_SKILL_LIBRARY = "false"        # 技能库
 ENABLE_MULTIMODAL = "false"           # 多模态总开关
 ENABLE_VISION_UNDERSTANDING = "false" # 视觉分析（须同时开启 ENABLE_MULTIMODAL）
 ENABLE_MULTI_PROPOSAL = "false"       # 多方案生成
+ENABLE_CHANGE_SETS = "false"          # 原子变更集（多实体一次审批/回滚；关闭时工具面不变）
+ENABLE_HARNESS_TOOL_PROFILES = "false"  # Harness P0-1 工具 profile 影子过滤（关闭时工具面不变）
+HARNESS_TOOL_PROFILE = "admin"          # P0-1 profile：chat/script/storyboard/generation/review/admin
 # 上下文与工具
 ENABLE_CONTEXT_COMPACTION = "false"   # 接近上下文上限时自动压缩历史
 ENABLE_BRANCH_SUMMARY = "true"        # 导航切换分支时摘要被放弃段（默认开）
@@ -118,6 +121,15 @@ WEB_FETCH_TIMEOUT_S = "8"             # web_fetch 出站超时（秒）
 WEB_FETCH_MAX_BYTES = "65536"         # web_fetch 响应字节上限（超限截断）
 ENABLE_REALTIME_EVENTS = "false"      # 实时事件通道（WS/中断/指令队列，Phase 3.2 轨道2）
 TURN_QUEUE_MAX = "3"                  # 每轮运行中指令队列上限
+ASSISTANT_RUN_EVENT_RETENTION_DAYS = "30"  # 运行事件保留天数（只清终态 run 事件）
+ASSISTANT_RUN_SNAPSHOT_EVENTS = "50"       # 每 N 个事件写快照
+ASSISTANT_RUN_SNAPSHOT_SECONDS = "300"     # 或每 N 秒写快照
+ASSISTANT_RUN_EVENT_PAYLOAD_MAX_BYTES = "65536"  # 单事件 payload 上限（超限截断）
+ASSISTANT_RUN_LEASE_SECONDS = "60"          # 运行租约时长（崩溃接管）
+ASSISTANT_RUN_LEASE_HEARTBEAT_SECONDS = "15"  # 租约心跳续期间隔
+ASSISTANT_APPROVAL_MODE = "interactive"     # interactive=可人工审批；unattended=ask 直接拒绝
+ASSISTANT_APPROVAL_TTL_SECONDS = "900"      # 执行审批有效期（秒）
+ASSISTANT_POLICY_DENY_TOOLS = ""            # 部署级硬拒绝工具（逗号分隔，命中即 deny）
 ENABLE_LAYERED_MEMORY = "false"       # 分层记忆（重要性压缩保护+MemoryRecord，Phase 3.4 轨道2）
 MEMORY_IMPORTANT_THRESHOLD = "0.8"    # 压缩重要性保护阈值
 MEMORY_L3_TIERS = "3,5,8"             # L3 注入条数分档（低/中/高复杂度）

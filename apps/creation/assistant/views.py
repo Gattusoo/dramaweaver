@@ -6,6 +6,7 @@
 from datetime import timedelta
 
 from django.db import transaction
+from django.db.models import Count
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
@@ -16,11 +17,17 @@ from rest_framework.response import Response
 from ..models import Play, TaskRecord, TaskStatus, TaskType
 from apps.core.system.permissions import is_platform_admin
 from ..permissions import can_write_play, get_accessible_play_ids
-from . import events
-from .models import AssistantMessage, AssistantSession, MessageRole, ProposalStatus
+from . import approvals as approval_service
+from . import events, run_journal
+from .change_sets import ChangeSetError
+from .models import (
+    ApprovalStatus, AssistantApproval, AssistantChangeSet, AssistantMessage, AssistantRun,
+    AssistantSession, ChangeSetStatus, MessageRole, ProposalStatus,
+)
 from .proposals import ProposalError, apply_proposal, discard_proposal
 from .serializers import (
-    AgentFeedbackSerializer, AssistantExperimentSerializer, AssistantMessageSerializer,
+    AgentFeedbackSerializer, AssistantApprovalSerializer, AssistantChangeSetDetailSerializer,
+    AssistantChangeSetSerializer, AssistantExperimentSerializer, AssistantMessageSerializer,
     AssistantProposalSerializer, AssistantSessionSerializer, AssistantSkillLibrarySerializer,
     CharacterVersionSerializer, InspirationSerializer, ReviewFeedbackSerializer,
     ScriptVersionSerializer,
@@ -33,9 +40,9 @@ _TERMINAL = (TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.CANCELLED)
 
 
 def active_task(session):
-    """会话当前运行中的轮次；终态或疑似崩溃的记录视为空闲。"""
+    """会话当前运行中的轮次；终态、等待审批或疑似崩溃的记录视为空闲。"""
     task = session.running_task
-    if task is None or task.status in _TERMINAL:
+    if task is None or task.status in _TERMINAL or task.status == TaskStatus.WAITING_APPROVAL:
         return None
     started = task.started_at or task.created_at
     if started and timezone.now() - started > STALE_RUNNING:
@@ -43,9 +50,77 @@ def active_task(session):
     return task
 
 
+def waiting_task(session):
+    """等待审批的轮次（非终态、非空闲）；入口惰性清理已过期审批。
+
+    `_finish` 进入等待态时会释放 running_task，因此这里按 run 关联查询，
+    不依赖会话的 running_task 指针。
+    """
+    approval_service.expire_stale(session=session)
+    pending = (AssistantApproval.objects.filter(
+        session=session, status=ApprovalStatus.PENDING)
+        .select_related("run__task_record").order_by("requested_at").first())
+    if pending is not None and pending.run is not None:
+        task = pending.run.task_record
+        if task is not None and task.status not in _TERMINAL:
+            return task
+    run = (AssistantRun.objects.filter(
+        session=session, task_record__status=TaskStatus.WAITING_APPROVAL)
+        .select_related("task_record").order_by("-pk").first())
+    return run.task_record if run is not None else None
+
+
+def _approval_pending_response(session, task):
+    """等待审批期间的新轮次请求：409 approval_pending，不创建 run。"""
+    approval = approval_service.waiting_approval(session)
+    payload = {
+        "detail": "当前轮次等待审批，请先批准或拒绝",
+        "reason": "approval_pending",
+        "task_record_id": task.pk if task is not None else None,
+    }
+    if approval is not None:
+        payload.update({
+            "approval_id": approval.pk,
+            "tool_name": approval.tool_name,
+            "expires_at": approval.expires_at.isoformat() if approval.expires_at else "",
+        })
+    return Response(payload, status=status.HTTP_409_CONFLICT)
+
+
 def _is_admin(user):
     """平台管理员判定（GLOBAL 技能库等平台级入口）。"""
     return is_platform_admin(user) or user.is_superuser
+
+
+def _idempotency_key(request, session):
+    """客户端幂等键 → 会话内唯一键；未提供返回空串。"""
+    raw = request.data.get("idempotency_key")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 160:
+        raise ValidationError({"idempotency_key": "幂等键须为 1-160 字符的字符串"})
+    return f"client:{session.pk}:{raw.strip()}"
+
+
+def _duplicate_turn_response(session, key):
+    """同一幂等键重复提交：返回已有 run/轮次，不创建新运行。"""
+    if not key:
+        return None
+    existing = (AssistantRun.objects.filter(idempotency_key=key)
+                .select_related("task_record").first())
+    if existing is None:
+        return None
+    message = (AssistantMessage.objects
+               .filter(task_record_id=existing.task_record_id, role=MessageRole.USER)
+               .order_by("-seq").first())
+    return Response({
+        "task_record_id": existing.task_record_id,
+        "run_id": existing.pk,
+        "cursor": events.last_cursor(session.pk),
+        "seq": message.seq if message else None,
+        "duplicate": True,
+        "message": AssistantMessageSerializer(message).data if message else None,
+    }, status=status.HTTP_202_ACCEPTED)
 
 
 def _strict_bool(value, default=False):
@@ -126,6 +201,13 @@ class AssistantSessionViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mi
                 "running_task", "play", "agent_config").get(pk=session.pk)
             if not can_write_play(request.user, session.play):
                 raise PermissionDenied("对该短剧只有只读权限，不能使用创作助手")
+            idempotency_key = _idempotency_key(request, session)
+            duplicate = _duplicate_turn_response(session, idempotency_key)
+            if duplicate is not None:
+                return duplicate
+            waiting = waiting_task(session)
+            if waiting is not None:
+                return _approval_pending_response(session, waiting)
             running = active_task(session)
             if running is not None:
                 # Phase 3.2（registry D5）：轮次运行中 → 有界指令队列（不触发新轮次）。
@@ -140,15 +222,19 @@ class AssistantSessionViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mi
                                 status=status.HTTP_429_TOO_MANY_REQUESTS)
             record = TaskRecord.objects.create(play=session.play, task_type=TaskType.ASSISTANT_TURN,
                                                status=TaskStatus.PENDING, input_summary={"session_id": session.pk})
-            gate_resp = _assistant_billing_gate(record)
+            gate_resp = _assistant_billing_gate(record, session)
             if gate_resp is not None:
                 return gate_resp
+            run = AssistantRun.objects.create(
+                task_record=record, session=session, play=session.play,
+                idempotency_key=idempotency_key or f"assistant-turn:{record.pk}")
             message = _save(session, MessageRole.USER, [{"type": "text", "text": text}], record)
             AssistantSession.objects.filter(pk=session.pk).update(running_task=record, updated_at=timezone.now())
             cursor = events.last_cursor(session.pk)
             # 提交后再派发：避免 worker 先于事务提交读取 TaskRecord
             transaction.on_commit(lambda: _send(record))
         return Response({"task_record_id": record.pk, "cursor": cursor, "seq": message.seq,
+                         "run_id": run.pk,
                          "message": AssistantMessageSerializer(message).data},
                         status=status.HTTP_202_ACCEPTED)
 
@@ -215,6 +301,13 @@ class AssistantSessionViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mi
                 "running_task", "play", "agent_config").get(pk=session.pk)
             if not can_write_play(request.user, session.play):
                 raise PermissionDenied("对该短剧只有只读权限，不能使用创作助手")
+            idempotency_key = _idempotency_key(request, session)
+            duplicate = _duplicate_turn_response(session, idempotency_key)
+            if duplicate is not None:
+                return duplicate
+            waiting = waiting_task(session)
+            if waiting is not None:
+                return _approval_pending_response(session, waiting)
             if active_task(session):
                 return Response({"detail": "上一轮对话尚未结束"}, status=status.HTTP_409_CONFLICT)
             if over_budget(session):
@@ -227,15 +320,19 @@ class AssistantSessionViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mi
                 play=session.play, task_type=TaskType.ASSISTANT_TURN, status=TaskStatus.PENDING,
                 input_summary={"session_id": session.pk, "mode": "collaborate",
                                "competitive": competitive, "styles": styles})
-            gate_resp = _assistant_billing_gate(record)
+            gate_resp = _assistant_billing_gate(record, session)
             if gate_resp is not None:
                 return gate_resp
+            run = AssistantRun.objects.create(
+                task_record=record, session=session, play=session.play,
+                idempotency_key=idempotency_key or f"assistant-turn:{record.pk}")
             message = _save(session, MessageRole.USER, [{"type": "text", "text": goal}], record)
             AssistantSession.objects.filter(pk=session.pk).update(running_task=record,
                                                                   updated_at=timezone.now())
             cursor = events.last_cursor(session.pk)
             transaction.on_commit(lambda: _send(record))
         return Response({"task_record_id": record.pk, "cursor": cursor, "seq": message.seq,
+                         "run_id": run.pk,
                          "message": AssistantMessageSerializer(message).data},
                         status=status.HTTP_202_ACCEPTED)
 
@@ -253,18 +350,30 @@ class AssistantSessionViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mi
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         session = self._own()
-        task = active_task(session)
+        task = active_task(session) or waiting_task(session)
         if task is None:
             return Response({"detail": "没有运行中的轮次"}, status=status.HTTP_409_CONFLICT)
+        # 取消同时作废未消费审批：等待中的任务不会被 worker 再拾取。
+        cancelled_approvals = approval_service.cancel_for_task(task, reason="轮次已取消")
         updated = TaskRecord.objects.filter(pk=task.pk).exclude(status__in=_TERMINAL).update(
             status=TaskStatus.CANCELLED)
-        if updated and task.status == TaskStatus.PENDING:
-            # 尚未开始：worker 可能永远不会执行，这里直接收尾，前端据 done 停止订阅
+        if updated and task.status in (TaskStatus.PENDING, TaskStatus.WAITING_APPROVAL):
+            # 尚未开始/等待审批：worker 可能永远不会执行，这里直接收尾，前端据 done 停止订阅
             TaskRecord.objects.filter(pk=task.pk).update(completed_at=timezone.now())
             AssistantSession.objects.filter(pk=session.pk, running_task=task).update(running_task=None)
+            run = AssistantRun.objects.filter(task_record=task).first()
+            if run is not None:
+                try:
+                    run_journal.append_event(run, "run_cancelled", {})
+                    run_journal.write_snapshot(run)
+                except Exception:  # noqa: BLE001 — 审计失败不阻断取消
+                    import logging
+                    logging.getLogger(__name__).exception(
+                        "取消等待轮次的事件写入失败 run=%s", run.pk)
             events.emit(session.pk, "cancelled")
             events.emit(session.pk, "done", {"outcome": "cancelled"})
-        return Response({"task_record_id": task.pk, "status": TaskStatus.CANCELLED})
+        return Response({"task_record_id": task.pk, "status": TaskStatus.CANCELLED,
+                         "cancelled_approvals": cancelled_approvals})
 
     @action(detail=True, methods=["get"], url_path="tree")
     def tree(self, request, pk=None):
@@ -491,6 +600,191 @@ class AssistantSessionViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mi
         return Response({"task_record_id": record.pk, "status": record.status, "trace": trace})
 
 
+class AssistantRunViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    """P1-2 第一阶段：一轮运行的用户可读摘要。
+
+    读权限按短剧成员（普通参与者可看摘要）；原始 RunSpec/hash 只给会话
+    所有者或平台管理员（diagnostics）。
+    """
+    permission_classes = [IsAuthenticated]
+    queryset = AssistantRun.objects.all()
+
+    def get_queryset(self):
+        qs = AssistantRun.objects.select_related("task_record", "session", "play")
+        if _is_admin(self.request.user):
+            return qs
+        return qs.filter(play_id__in=get_accessible_play_ids(self.request.user))
+
+    def retrieve(self, request, *args, **kwargs):
+        from .run_spec import build_run_summary
+        run = self.get_object()
+        include_diagnostics = (_is_admin(request.user)
+                               or run.session.user_id == request.user.pk)
+        return Response(build_run_summary(run, include_diagnostics=include_diagnostics))
+
+    def _require_run_reader(self, run):
+        """事件/恢复读取：仅会话所有者或平台管理员（摘要仍按短剧成员）。"""
+        if _is_admin(self.request.user) or run.session.user_id == self.request.user.pk:
+            return
+        raise PermissionDenied("仅会话所有者或管理员可查看运行事件")
+
+    @action(detail=True, methods=["get"])
+    def events(self, request, pk=None):
+        """GET /api/assistant/runs/{id}/events/?after_seq=&limit=200 事件重放。"""
+        run = self.get_object()
+        self._require_run_reader(run)
+        try:
+            after = max(0, int(request.query_params.get("after_seq", 0) or 0))
+            limit = max(1, min(int(request.query_params.get("limit", 200) or 200), 1000))
+        except (TypeError, ValueError):
+            raise ValidationError({"after_seq": "after_seq/limit 应为整数"})
+        items, has_more = run_journal.read_events(run, after, limit)
+        return Response({
+            "run_id": run.pk,
+            "events": items,
+            "last_seq": run_journal.current_last_seq(run),
+            "next_after_seq": items[-1]["seq"] if items else after,
+            "has_more": has_more,
+        })
+
+    @action(detail=True, methods=["get"])
+    def stream(self, request, pk=None):
+        """GET /api/assistant/runs/{id}/stream/?after_seq=&wait= SSE 断线重连。"""
+        import json as _json
+        import time as _time
+
+        from django.http import StreamingHttpResponse
+
+        run = self.get_object()
+        self._require_run_reader(run)
+        try:
+            after = max(0, int(request.query_params.get("after_seq", 0) or 0))
+        except (TypeError, ValueError):
+            raise ValidationError({"after_seq": "应为非负整数"})
+        try:
+            wait = max(0, min(25, int(request.query_params.get("wait", 25) or 0)))
+        except (TypeError, ValueError):
+            wait = 25
+
+        def _generate():
+            cursor = after
+            deadline = _time.monotonic() + wait
+            while True:
+                items, has_more = run_journal.read_events(run, cursor, 200)
+                for event in items:
+                    cursor = event["seq"]
+                    yield f"id: {cursor}\ndata: {_json.dumps(event, ensure_ascii=False)}\n\n"
+                if has_more:
+                    continue
+                if run_journal.is_terminal(run) or _time.monotonic() >= deadline:
+                    yield "event: end\ndata: {}\n\n"
+                    return
+                _time.sleep(0.5)
+
+        response = StreamingHttpResponse(_generate(), content_type="text/event-stream")
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response
+
+    @action(detail=True, methods=["post"])
+    def resume(self, request, pk=None):
+        """POST /api/assistant/runs/{id}/resume/ 校验 RunSpec 并恢复运行。"""
+        run = self.get_object()
+        self._require_run_reader(run)
+        result = run_journal.resume_run(run)
+        code = result.pop("status", 202)
+        return Response(result, status=code)
+
+    @action(detail=True, methods=["get"])
+    def approvals(self, request, pk=None):
+        """GET /api/assistant/runs/{id}/approvals/?status= 该运行的审批列表。"""
+        run = self.get_object()
+        approval_service.expire_stale(session=run.session)
+        qs = AssistantApproval.objects.filter(run=run).select_related(
+            "run", "session", "play", "payer").order_by("requested_at")
+        status_param = request.query_params.get("status")
+        if status_param:
+            if status_param.upper() not in ApprovalStatus.values:
+                qs = qs.none()
+            else:
+                qs = qs.filter(status=status_param.upper())
+        rows = AssistantApprovalSerializer(
+            qs, many=True, context={"request": request}).data
+        return Response({"run_id": run.pk, "approvals": rows})
+
+
+class AssistantApprovalViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                               viewsets.GenericViewSet):
+    """执行审批（P1-1）：短剧成员只读查看；只有 payer 能批准/拒绝。
+
+    approve/reject 均为一次 CAS；决定后立即尝试恢复运行。恢复失败不回滚
+    审批决定（用户已表达意图），响应里的 resume 给出可诊断原因。
+    """
+    serializer_class = AssistantApprovalSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = AssistantApproval.objects.select_related(
+            "run", "session", "play", "payer", "assistant_message")
+        if not _is_admin(self.request.user):
+            qs = qs.filter(play_id__in=get_accessible_play_ids(self.request.user))
+        params = self.request.query_params
+        status_param = params.get("status")
+        if status_param:
+            upper = str(status_param).upper()
+            qs = qs.filter(status=upper) if upper in ApprovalStatus.values else qs.none()
+        for param, field in (("session", "session_id"), ("run", "run_id"), ("play", "play_id")):
+            value = params.get(param)
+            if value:
+                qs = qs.filter(**{field: value}) if str(value).isdigit() else qs.none()
+        return qs.order_by("-requested_at")
+
+    def _decide(self, request, decision):
+        approval = self.get_object()  # 无短剧访问权 -> 404
+        reason = request.data.get("reason") or ""
+        if not isinstance(reason, str):
+            raise ValidationError({"reason": "应为字符串"})
+        if len(reason) > 2000:
+            raise ValidationError({"reason": "过长（上限2000字）"})
+        expected_args_hash = request.data.get("expected_args_hash") or ""
+        if not isinstance(expected_args_hash, str) or len(expected_args_hash) > 64:
+            raise ValidationError({"expected_args_hash": "应为不超过64字符的字符串"})
+        try:
+            approval = approval_service.decide(
+                approval, user=request.user, decision=decision,
+                reason=reason, expected_args_hash=expected_args_hash.strip())
+        except approval_service.ApprovalPermission as exc:
+            return Response({"detail": str(exc), "reason": exc.code},
+                            status=status.HTTP_403_FORBIDDEN)
+        except approval_service.ApprovalInvalid as exc:
+            return Response({"detail": str(exc), "reason": exc.code},
+                            status=status.HTTP_409_CONFLICT)
+        resume = None
+        try:
+            resume = run_journal.resume_run(approval.run)
+        except Exception:  # noqa: BLE001 — 决定已落库，恢复失败可从运行详情重试
+            import logging
+            logging.getLogger(__name__).exception(
+                "审批后恢复运行失败 approval=%s", approval.pk)
+            resume = {"ok": False, "reason": "resume_failed", "status": 500}
+        approval.refresh_from_db()
+        return Response({
+            "approval": AssistantApprovalSerializer(
+                approval, context={"request": request}).data,
+            "resume": resume,
+        })
+
+    @action(detail=True, methods=["post"])
+    def approve(self, request, pk=None):
+        """POST /api/assistant/approvals/{id}/approve/ {expected_args_hash?}"""
+        return self._decide(request, "approved")
+
+    @action(detail=True, methods=["post"])
+    def reject(self, request, pk=None):
+        """POST /api/assistant/approvals/{id}/reject/ {reason?}"""
+        return self._decide(request, "rejected")
+
+
 def _send(record):
     from ..pipeline.dispatcher import TASK_NAME_MAP, send_task
     result = send_task(TASK_NAME_MAP[TaskType.ASSISTANT_TURN], args=[record.pk])
@@ -498,24 +792,28 @@ def _send(record):
         TaskRecord.objects.filter(pk=record.pk).update(celery_task_id=getattr(result, "id", "") or "")
 
 
-def _assistant_billing_gate(record):
+def _assistant_billing_gate(record, session=None):
     """助手轮次的计费派发闸（billing 变更接线）：拒绝时返回 Response，通过返回 None。
 
     hold ref 按轮次独立（("task_record", record.pk)）——每轮预扣/对账独立，
-    不与 pipeline 侧共享语义。余额不足 → 402 + reason="insufficient_points"
-    （reason 而非 code：渲染器信封冲突）；槽位满 → 409 + reason="quota_exceeded"。
-    通过时 hold 信息写 record.input_summary["billing_hold"]（终态对账读）。
+    不与 pipeline 侧共享语义。付款方与会话用户对齐（BYO：谁发起会话谁承担
+    模型费用；无会话用户时回退短剧创建者）。余额不足 → 402 + reason=
+    "insufficient_points"（reason 而非 code：渲染器信封冲突）；槽位满 →
+    409 + reason="quota_exceeded"。通过时 hold 信息写
+    record.input_summary["billing_hold"]（终态对账读）。
     """
     from apps.billing.services.gate import InsufficientPoints, QuotaExceeded, dispatch_gate, release_after_dispatch
     from apps.billing.services.wallet import yuan_to_points
     from .cost_estimator import estimate_task_cost
+    payer = approval_service.resolve_payer(session) if session is not None else None
+    payer = payer or record.play.created_by
     estimate = 0
     try:
         estimate = yuan_to_points(estimate_task_cost(record.play, TaskType.ASSISTANT_TURN)["estimated_cost"])
     except Exception:  # noqa: BLE001 — 估算失败按 0 预扣（design D3：不阻断创作）
         pass
     try:
-        hold = dispatch_gate(record.play.created_by, ("task_record", record.pk),
+        hold = dispatch_gate(payer, ("task_record", record.pk),
                              estimate, slot_kind="ai")
     except InsufficientPoints as exc:
         TaskRecord.objects.filter(pk=record.pk).update(
@@ -539,7 +837,7 @@ def _assistant_billing_gate(record):
         summary = dict(record.input_summary or {})
         summary["billing_hold"] = {"entry_id": hold.entry.pk, "amount": hold.entry.amount}
         TaskRecord.objects.filter(pk=record.pk).update(input_summary=summary)
-    release_after_dispatch(record.play.created_by, hold, "ai")
+    release_after_dispatch(payer, hold, "ai")
     return None
 
 
@@ -572,6 +870,9 @@ class AssistantProposalViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
         from .models import AssistantProposal
         qs = AssistantProposal.objects.filter(play_id__in=get_accessible_play_ids(self.request.user))
         params = self.request.query_params
+        # 列表默认不作为独立卡片暴露子提案；详情/操作仍可定位，以便返回 409 归属提示
+        if self.action == "list" and not _strict_bool(params.get("include_change_set"), False):
+            qs = qs.filter(change_set__isnull=True)
         for param, field in (("play", "play_id"), ("session", "session_id")):
             value = params.get(param)
             if value:
@@ -650,6 +951,75 @@ class AssistantProposalViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
         if not isinstance(redo, bool):
             raise ValidationError({"redo": "应为布尔值"})
         return self._handle(lambda pid, user: apply_selected(pid, user, redo=redo))
+
+
+class AssistantChangeSetViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                               viewsets.GenericViewSet):
+    """原子变更集：列表/详情/预览/apply/discard/rollback/inverse。
+
+    读权限=短剧成员；写操作在服务层校验 can_write_play（只读成员 403）。
+    """
+    serializer_class = AssistantChangeSetSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = (AssistantChangeSet.objects.filter(
+            play_id__in=get_accessible_play_ids(self.request.user),
+        ).select_related("play", "session").annotate(proposal_count=Count("proposals"))
+              .order_by("-created_at"))
+        params = self.request.query_params
+        for param, field in (("play", "play_id"), ("session", "session_id")):
+            value = params.get(param)
+            if value:
+                qs = qs.filter(**{field: value}) if str(value).isdigit() else qs.none()
+        status_value = params.get("status")
+        if status_value:
+            qs = (qs.filter(status=status_value) if status_value in ChangeSetStatus.values
+                  else qs.none())
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == "list":
+            return AssistantChangeSetSerializer
+        return AssistantChangeSetDetailSerializer
+
+    def _handle(self, fn, *args):
+        change_set = self.get_object()  # 无访问权限 -> 404
+        try:
+            result = fn(change_set.pk, self.request.user, *args)
+        except ChangeSetError as exc:
+            return Response(exc.detail(), status=exc.status_code)
+        # 重新取带 annotate 的实例，避免详情序列化触发额外计数查询
+        result = self.get_queryset().get(pk=result.pk)
+        return Response(self.get_serializer(result).data)
+
+    @action(detail=True, methods=["get"], url_path="preview")
+    def preview(self, request, pk=None):
+        from .change_sets import preview_change_set
+        return Response(preview_change_set(self.get_object()))
+
+    @action(detail=True, methods=["post"])
+    def apply(self, request, pk=None):
+        from .change_sets import apply_change_set
+        redo = request.data.get("redo", False)
+        if not isinstance(redo, bool):
+            raise ValidationError({"redo": "应为布尔值"})
+        return self._handle(apply_change_set, redo)
+
+    @action(detail=True, methods=["post"])
+    def discard(self, request, pk=None):
+        from .change_sets import discard_change_set
+        return self._handle(discard_change_set)
+
+    @action(detail=True, methods=["post"])
+    def rollback(self, request, pk=None):
+        from .change_sets import rollback_change_set
+        return self._handle(rollback_change_set)
+
+    @action(detail=True, methods=["post"])
+    def inverse(self, request, pk=None):
+        from .change_sets import build_inverse_change_set
+        return self._handle(build_inverse_change_set)
 
 
 class AssistantSkillViewSet(viewsets.ViewSet):

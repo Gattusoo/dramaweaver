@@ -8,7 +8,8 @@
     ① ENABLE_PROGRESSIVE_AUTONOMY 开启
     ② payload.confidence ≥ AUTO_APPROVE_MIN_CONFIDENCE
     ③ trust_score ≥ auto_approve_threshold（阈值：行值 > settings.TRUST_DEFAULT_THRESHOLD）
-    ④ kind != SHOT_DELETE（不可逆删除不自动化）
+    ④ 不在排除集合：GENERATION/SHOT_DELETE，或 payload 标记 cost/external/critical
+    执行审批永不自动（P1-1）；trust 只影响内容提案。
 """
 import logging
 
@@ -103,16 +104,37 @@ def proposal_confidence(proposal) -> float:
         return 0.0
 
 
+_AUTO_APPROVE_EXCLUDED_KINDS = frozenset({
+    ProposalKind.GENERATION,     # 生成请求会产生模型/渲染费用，不能自动放行
+    ProposalKind.SHOT_DELETE,    # 不可逆删除
+})
+_AUTO_APPROVE_EXCLUDED_FLAGS = ("cost", "external", "critical")
+
+
+def _auto_approve_excluded(proposal) -> bool:
+    """付费/外部/关键操作显式排除（P1-1 信任边界）。
+
+    payload 里出现 cost/external/critical 标记，或 risk 为 critical，
+    一律转人工 apply；trust 只作用于内容提案。
+    """
+    if proposal.kind in _AUTO_APPROVE_EXCLUDED_KINDS:
+        return True
+    payload = proposal.payload if isinstance(proposal.payload, dict) else {}
+    if any(bool(payload.get(flag)) for flag in _AUTO_APPROVE_EXCLUDED_FLAGS):
+        return True
+    return str(payload.get("risk") or "").lower() == "critical"
+
+
 def should_auto_approve(user, proposal) -> bool:
-    """渐进自动批准判定（design D3 四条件）。任一不满足即 False。"""
+    """渐进自动批准判定（design D3 四条件 + P1-1 信任边界）。任一不满足即 False。"""
     from django.conf import settings
     try:
         if not getattr(settings, "ENABLE_PROGRESSIVE_AUTONOMY", False):
             return False
         if proposal is None or proposal.pk is None:
             return False
-        if proposal.kind == ProposalKind.SHOT_DELETE:
-            return False  # 不可逆删除不自动化
+        if _auto_approve_excluded(proposal):
+            return False  # 付费/外发/不可逆/关键操作必须人工 apply
         if proposal_confidence(proposal) < float(getattr(
                 settings, "AUTO_APPROVE_MIN_CONFIDENCE", 0.8)):
             return False

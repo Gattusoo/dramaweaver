@@ -14,9 +14,13 @@ from django.utils import timezone
 
 from ..models import TaskRecord, TaskStatus, TaskType
 from ..permissions import triggered_by
-from . import events, eval_hooks
+from . import events, eval_hooks, run_journal
 from .models import AssistantMessage, AssistantSession, MessageRole
-from .resilience import ToolExecutor, _args_summary
+from .resilience import ToolExecutor, ToolPaused, _args_summary
+from .run_spec import (
+    build_collaboration_run_spec, build_run_spec, ensure_run, persist_run_spec, text_hash,
+)
+from .tool_manifest import manifest_for, tool_specs_for
 from .tools import ToolContext, tool_specs
 from .trace import TraceRecorder
 
@@ -82,9 +86,14 @@ def over_budget(session, budget=None):
     return limit is not None and session_cost(session) >= Decimal(str(limit))
 
 
-def system_prompt(session):
+def prompt_template(session):
+    """未拼接记忆/技能/反馈的静态 system prompt 模板。"""
     templates = (session.agent_config.prompt_templates or {}) if session.agent_config else {}
-    base = templates.get("assistant_system") or DEFAULT_SYSTEM
+    return templates.get("assistant_system") or DEFAULT_SYSTEM
+
+
+def system_prompt(session):
+    base = prompt_template(session)
     # Phase 1.1: 自动加载项目记忆到system prompt（对齐Pi Agent/Claude Code）
     from .project_memory import build_memory_prompt_section
     memory_section = build_memory_prompt_section(session.play)
@@ -99,7 +108,7 @@ def system_prompt(session):
     feedback_section = _agent_feedback_section(session)
     # Phase 2.4.2: 多方案生成提示（仅开关开启时，引导创意类任务主动出多方案）
     return (base + memory_section + l3_section + skills_section + learning_section
-            + feedback_section + _multi_proposal_hint())
+            + feedback_section + _multi_proposal_hint() + _change_set_hint())
 
 
 def _agent_feedback_section(session):
@@ -158,6 +167,17 @@ def _multi_proposal_hint():
             "当用户要求整集改写、需要多种创作风格比较，或明确想要备选方案时，"
             "可用 propose_multiple 一次给出 2-3 个风格不同的方案（会产生多次模型费用）；"
             "单点小改动仍用普通 propose_* 工具。")
+
+
+def _change_set_hint():
+    """变更集开启时的协作提示；关闭时返回空串，prompt 与建设前一致。"""
+    from django.conf import settings
+    if not getattr(settings, "ENABLE_CHANGE_SETS", False):
+        return ""
+    return ("\n\n## 原子变更集\n"
+            "当一个创作意图需要同时修改多个场景/镜头/角色，且这些修改必须一起生效时，"
+            "优先用 propose_change_set 一次提交 2-20 条操作；单实体小改仍用普通 propose_*。"
+            "变更集整组只需用户审批一次，生成请求会固定排在内容之后执行。")
 
 
 def _learning_section(session):
@@ -450,9 +470,39 @@ def _cancelled(record):
     return TaskRecord.objects.filter(pk=record.pk, status=TaskStatus.CANCELLED).exists()
 
 
+def _approval_available(session, record) -> bool:
+    """是否存在可交互审批通道；系统/定时 run 的 ask 必须 fail-closed。
+
+    目前助手轮次都由用户消息触发；保留显式退出条件，后续定时/批处理接入
+    时在 input_summary 标记 unattended/trigger 即可自动 deny。
+    """
+    from django.conf import settings
+    if str(getattr(settings, "ASSISTANT_APPROVAL_MODE", "interactive")).lower() != "interactive":
+        return False
+    summary = record.input_summary or {}
+    if summary.get("unattended"):
+        return False
+    return summary.get("trigger") not in ("cron", "schedule", "system", "batch")
+
+
 def _proposal_event(p):
     from .serializers import AssistantProposalSerializer
     return AssistantProposalSerializer(p).data
+
+
+def _flush_tool_proposals(sid, ctx, record, recorder):
+    """把本批次工具已产生的提案发到事件流并清空，避免暂停/恢复重复发送。"""
+    proposals = list(ctx.proposals or [])
+    ctx.proposals = []
+    for proposal in proposals:
+        events.emit(sid, "proposal", {
+            **_proposal_event(proposal),
+            "triggered_by": triggered_by(ctx.session.user_id, ctx.session.play),
+        })
+        eval_hooks.run_evals(eval_hooks.PROPOSAL_CREATED, sid, {
+            "session": ctx.session, "record": record, "trace_recorder": recorder,
+            "proposal": proposal,
+        })
 
 
 def _message_event(m):
@@ -608,19 +658,291 @@ def _maybe_collaborate(record, session, recorder, budget):
     return result.get("outcome") or "done"
 
 
-def _loop(record, session, recorder):
-    from apps.ai_gateway.gateway import AIGateway
-    budget = budget_of(session)
-    sid = session.pk
-    gateway = AIGateway()
-    tools = tool_specs()
+def _tool_specs_for_session(session):
+    """本轮工具面：内置 + 注册表，最后按 P0-1 profile 影子过滤。"""
+    specs = tool_specs()
     # 注册表工具合并（registry D2）：对当前用户可见的启用工具并入工具面；
     # 开关关闭时 registry_specs 返回 []，行为与现状一致。
     try:
         from . import registry as _registry
-        tools = tools + _registry.registry_specs(session.user)
+        specs = specs + _registry.registry_specs(session.user)
     except Exception:  # noqa: BLE001 — 注册表坏条目/查询失败不拖垮轮次
         logger.exception("注册表工具列表合并失败，仅使用内置工具")
+    return _apply_tool_profile(specs)
+
+
+def _apply_tool_profile(specs):
+    """P0-1 影子过滤：开关关闭原样返回；开启后按 profile 白名单过滤（未知 profile 为空）。"""
+    from django.conf import settings
+
+    if not getattr(settings, "ENABLE_HARNESS_TOOL_PROFILES", False):
+        return specs
+    profile = (getattr(settings, "HARNESS_TOOL_PROFILE", "admin") or "admin").strip().lower()
+    return tool_specs_for(profile, specs)
+
+
+def _journal(run, event_type, payload=None, epoch=None):
+    """追加运行事件：失败只记日志，绝不阻断轮次。"""
+    if run is None:
+        return None
+    try:
+        return run_journal.append_event(run, event_type, payload, epoch=epoch)
+    except Exception:  # noqa: BLE001
+        logger.exception("运行事件写入失败 run=%s type=%s",
+                         getattr(run, "pk", None), event_type)
+        return None
+
+
+def _assert_lease(run, epoch):
+    """旧 worker 的 fencing 检查：epoch 被接管后立即停止执行与写入。"""
+    if run is None or epoch is None:
+        return
+    try:
+        valid = run_journal.lease_valid(run, epoch)
+    except Exception:  # noqa: BLE001 — 租约检查故障不阻断轮次
+        logger.exception("租约检查失败 run=%s", getattr(run, "pk", None))
+        return
+    if not valid:
+        raise run_journal.RunFencedError(f"运行 {run.pk} 的租约已被接管")
+
+
+def _attach_single_run_spec(run, session, record, *, system, tools, budget, model):
+    """单 Agent 在协作决策后、进入工具循环前构建契约（失败不阻断轮次）。"""
+    try:
+        spec = build_run_spec(
+            session, record,
+            system_prompt=system,
+            prompt_template=prompt_template(session),
+            tool_specs=tools,
+            budget=budget,
+            model=model,
+            mode="single",
+        )
+        persist_run_spec(run, spec)
+    except Exception:  # noqa: BLE001 — 契约失败只影响摘要/恢复，不影响本轮
+        logger.exception("RunSpec 构建失败 task=%s", getattr(record, "pk", None))
+
+
+def _attach_collaboration_run_spec(run, session, record, *, budget):
+    """协作轮只记 mode 与参与角色，不冒充单 Agent 契约。"""
+    try:
+        from .models import AgentCommunication
+        roles = list(AgentCommunication.objects.filter(task_record_id=record.pk)
+                     .values_list("sender", flat=True).distinct())
+        spec = build_collaboration_run_spec(session, record, budget=budget, roles=roles)
+        persist_run_spec(run, spec)
+    except Exception:  # noqa: BLE001
+        logger.exception("协作 RunSpec 构建失败 task=%s", getattr(record, "pk", None))
+
+
+def _tool_call_seen(run, tool_use_id) -> bool:
+    if run is None or not tool_use_id:
+        return False
+    from .models import AssistantRunEvent
+    try:
+        return AssistantRunEvent.objects.filter(
+            run=run, type="tool_call", payload__tool_use_id=tool_use_id).exists()
+    except Exception:  # noqa: BLE001 — JSON 查询失败时保守视为已存在（不重复写）
+        logger.exception("工具调用事件查询失败 run=%s uid=%s", run.pk, tool_use_id)
+        return True
+
+
+def _message_for_tool_use(session, tool_use_id):
+    for msg in (session.messages.filter(role=MessageRole.ASSISTANT)
+                .order_by("-seq")[:200]):
+        for block in msg.content or []:
+            if (isinstance(block, dict) and block.get("type") == "tool_use"
+                    and block.get("id") == tool_use_id):
+                return msg
+    return None
+
+
+def _resume_approval_candidate(run):
+    """找到尚未产生 tool_result 的 APPROVED/REJECTED 审批（批次恢复入口）。"""
+    if run is None:
+        return None
+    from .models import ApprovalStatus, AssistantApproval
+    rows = (AssistantApproval.objects.filter(
+        run=run, status__in=[ApprovalStatus.APPROVED, ApprovalStatus.REJECTED])
+        .select_related("assistant_message").order_by("requested_at"))
+    for approval in rows:
+        if run_journal.lookup_tool_result(run, approval.tool_use_id) is None:
+            return approval
+    return None
+
+
+def _pending_approval_exists(run) -> bool:
+    if run is None:
+        return False
+    from .models import ApprovalStatus, AssistantApproval
+    return AssistantApproval.objects.filter(
+        run=run, status=ApprovalStatus.PENDING).exists()
+
+
+def _emit_approval_required(sid, run, epoch, approval, tool_name, tool_use_id):
+    expires = approval.expires_at.isoformat() if approval.expires_at else ""
+    _journal(run, "approval_required", {
+        "approval_id": approval.pk,
+        "tool": tool_name,
+        "tool_use_id": tool_use_id,
+        "args_hash": approval.args_hash,
+        "risk": approval.risk,
+        "effect": approval.effect,
+        "reason": approval.reason,
+        "expires_at": expires,
+        "policy_fingerprint": approval.policy_fingerprint,
+    }, epoch)
+    events.emit(sid, "approval_required", {
+        "approval_id": approval.pk,
+        "tool": tool_name,
+        "tool_use_id": tool_use_id,
+        "risk": approval.risk,
+        "effect": approval.effect,
+        "reason": approval.reason,
+        "expires_at": expires,
+    })
+
+
+def _result_content(payload: dict) -> str:
+    text = payload.get("result_text")
+    if isinstance(text, str):
+        return text
+    return json.dumps(
+        {"recovered": True, "detail": "该工具已在此前执行完成，结果内容未保留"},
+        ensure_ascii=False)
+
+
+def _resume_approval_batch(record, session, recorder, run, epoch, executor,
+                           approval, tool_calls, max_tool_calls):
+    """恢复一条 assistant 消息的 tool_use 批次。
+
+    - 已有 tool_result 的兄弟调用按 tool_use_id 复用，不重跑；
+    - 被批准调用执行前消费审批；被拒绝调用只生成 approval_rejected 结果；
+    - 其他兄弟调用重新过 policy，ask 则创建新审批并再次暂停。
+    返回 (outcome, tool_calls)；outcome ∈ continue / waiting_approval / awaiting_user。
+    """
+    from . import approvals as approval_service
+    from .models import ApprovalStatus, AssistantApproval
+
+    message = approval.assistant_message
+    if message is None or message.session_id != session.pk:
+        message = _message_for_tool_use(session, approval.tool_use_id)
+    if message is None:
+        raise RuntimeError("审批对应的工具调用消息缺失，无法恢复")
+    uses = [b for b in (message.content or [])
+            if isinstance(b, dict) and b.get("type") == "tool_use"]
+    # 同一批次可能有多个已决定审批；只把各 uid 自己的 APPROVED 授权传给执行器。
+    # PENDING 不传（由 policy gate 复用并再次暂停），REJECTED 直接合成结果。
+    decided = {
+        row.tool_use_id: row for row in AssistantApproval.objects.filter(
+            run=run, tool_use_id__in=[u.get("id") for u in uses if u.get("id")],
+            status__in=[ApprovalStatus.APPROVED, ApprovalStatus.REJECTED],
+        )
+    }
+    sid = session.pk
+    ctx = ToolContext(session, message)
+    results = []
+    for use in uses:
+        uid = use.get("id") or ""
+        tname = use.get("name")
+        tool_input = use.get("input") or {}
+        if not uid or not tname:
+            continue
+        uid_approval = decided.get(uid)
+        existing = run_journal.lookup_tool_result(run, uid)
+        if existing is not None:
+            text = _result_content(existing)
+            item = {"type": "tool_result", "tool_use_id": uid, "content": text}
+            if existing.get("is_error"):
+                item["is_error"] = True
+            results.append(item)
+            continue
+        seen_call = _tool_call_seen(run, uid)
+        if not seen_call and tool_calls >= int(max_tool_calls):
+            results.append({"type": "tool_result", "tool_use_id": uid,
+                            "is_error": True, "content": "已达本轮工具调用上限"})
+            continue
+        if not seen_call:
+            tool_calls += 1
+        _assert_lease(run, epoch)
+        if not seen_call:
+            _journal(run, "tool_call", {
+                "tool_use_id": uid, "name": tname,
+                "args_hash": run_journal.tool_args_hash(tname, tool_input),
+                "args_summary": _args_summary(tool_input),
+            }, epoch)
+            events.emit(sid, "tool_call", {"tool_use_id": uid, "name": tname,
+                                           "input": tool_input})
+        is_error, meta = False, {}
+        with recorder.span("tool_call", tname) as tspan:
+            try:
+                if uid_approval is not None \
+                        and uid_approval.status == ApprovalStatus.REJECTED:
+                    result = {"error": "approval_rejected",
+                              "reason": uid_approval.decision_reason or "用户拒绝了该操作"}
+                    is_error = True
+                    meta = {"approval_rejected": True}
+                else:
+                    passed = (uid_approval
+                              if uid_approval is not None
+                              and uid_approval.status == ApprovalStatus.APPROVED else None)
+                    result, is_error, meta = executor.run(
+                        ctx, tname, tool_input, tool_use_id=uid, approval=passed)
+            except ToolPaused as pause:
+                tspan["attributes"].update({
+                    "tool": tname, "paused": True,
+                    "policy": pause.decision.to_dict(),
+                })
+                _flush_tool_proposals(sid, ctx, record, recorder)
+                _emit_approval_required(
+                    sid, run, epoch, pause.approval, tname, uid)
+                return "waiting_approval", tool_calls
+            except approval_service.ApprovalInvalid as exc:
+                result = {"error": exc.code, "reason": str(exc)}
+                is_error, meta = True, {"approval_invalid": exc.code}
+                if uid_approval is not None \
+                        and uid_approval.status == ApprovalStatus.APPROVED:
+                    approval_service.cancel_approval(
+                        uid_approval, reason=f"恢复校验失败：{exc.code}")
+            if uid_approval is not None \
+                    and uid_approval.status == ApprovalStatus.APPROVED \
+                    and meta.get("policy", {}).get("effect") == "deny":
+                approval_service.cancel_approval(
+                    uid_approval, reason="策略已拒绝该调用")
+            text = json.dumps(result, ensure_ascii=False, default=str)[:MAX_RESULT_CHARS]
+            _journal(run, "tool_result", {
+                "tool_use_id": uid, "name": tname, "is_error": is_error,
+                "result_hash": text_hash(text), "result_size": len(text),
+                "result_text": text,
+            }, epoch)
+            tspan["attributes"].update({
+                "tool": tname, "args_summary": _args_summary(tool_input),
+                "is_error": is_error, **meta,
+            })
+        recorder.last_tool = tname
+        results.append({"type": "tool_result", "tool_use_id": uid, "content": text,
+                        **({"is_error": True} if is_error else {})})
+
+    _assert_lease(run, epoch)
+    tool_message = _save(session, MessageRole.TOOL, results, record)
+    _tree_sync(session, MessageRole.TOOL, results, tree=None)
+    events.emit(session.pk, "message", _message_event(tool_message))
+    _flush_tool_proposals(sid, ctx, record, recorder)
+    if ctx.questions:
+        ask = next((u for u in uses if u.get("name") == "ask_user"), None)
+        if ask is not None:
+            events.emit(session.pk, "question", {
+                "tool_use_id": ask["id"], "questions": ctx.questions})
+            return "awaiting_user", tool_calls
+    return "continue", tool_calls
+
+
+def _loop(record, session, recorder, run=None, epoch=None):
+    from apps.ai_gateway.gateway import AIGateway
+    budget = budget_of(session)
+    sid = session.pk
+    gateway = AIGateway()
+    tools = _tool_specs_for_session(session)
     system = system_prompt(session)
     # 多级模型选择（主计划 3.3.2/3.3.3）：按本轮复杂度选档；档位未配置回退
     # assistant 候选链（model=None → chat 内部走候选链，行为与单档配置一致）。
@@ -634,11 +956,36 @@ def _loop(record, session, recorder):
     except Exception:  # noqa: BLE001 — 选档失败回退默认链
         logger.exception("多级模型选档失败 session=%s", sid)
     tool_calls = 0
-    executor = ToolExecutor(budget, sid)
-    collaborated = _maybe_collaborate(record, session, recorder, budget)
-    if collaborated is not None:
-        return collaborated
-    _planning_bootstrap(session, tools, record=record)
+    executor = ToolExecutor(
+        budget, sid, run=run,
+        tool_names=[spec.get("name") for spec in tools if isinstance(spec, dict)],
+        approval_available=_approval_available(session, record),
+    )
+    if _pending_approval_exists(run):
+        # 不应在待审批时被派发；防御性返回等待态，绝不再调用模型。
+        return "waiting_approval"
+    resume_approval = _resume_approval_candidate(run)
+    if resume_approval is not None:
+        _journal(run, "run_started", {"mode": "single", "tool_count": len(tools),
+                                      "lease_epoch": epoch, "resumed": True}, epoch)
+        tool_calls = int(run_journal.resume_state(run)["state"].get("tool_calls") or 0)
+        outcome, tool_calls = _resume_approval_batch(
+            record, session, recorder, run, epoch, executor, resume_approval,
+            tool_calls, int(budget["max_tool_calls"]))
+        if outcome != "continue":
+            return outcome
+    else:
+        collaborated = _maybe_collaborate(record, session, recorder, budget)
+        if collaborated is not None:
+            _attach_collaboration_run_spec(run, session, record, budget=budget)
+            _journal(run, "run_started", {"mode": "collaboration", "tool_count": 0,
+                                          "lease_epoch": epoch}, epoch)
+            return collaborated
+        _attach_single_run_spec(run, session, record, system=system, tools=tools,
+                                budget=budget, model=tier_model)
+        _journal(run, "run_started", {"mode": "single", "tool_count": len(tools),
+                                      "lease_epoch": epoch}, epoch)
+        _planning_bootstrap(session, tools, record=record)
     from .planning import FailureTracker
     failure_tracker = FailureTracker()
     from django.conf import settings as django_settings
@@ -652,6 +999,7 @@ def _loop(record, session, recorder):
             if tree is not None:
                 _save_tree(tree, sid)
     for iteration in range(int(budget["max_iterations"])):
+        _assert_lease(run, epoch)
         if _cancelled(record):
             events.emit(sid, "cancelled")
             return "cancelled"
@@ -676,6 +1024,8 @@ def _loop(record, session, recorder):
                 compacted = maybe_auto_compact(session, tree=tree, task_record=record)
                 if compacted is not None and compacted.compacted:
                     events.emit(sid, "compaction", compacted.to_dict())
+                    _journal(run, "compaction", {"compacted": True,
+                                                 "tokens_before": compacted.tokens_before}, epoch)
                     tree_dirty = True
             except Exception:  # noqa: BLE001
                 logger.exception("自动压缩失败 session=%s", sid)
@@ -719,14 +1069,83 @@ def _loop(record, session, recorder):
                 continue
             tool_calls += 1
             tname = use.get("name")
+            _assert_lease(run, epoch)
+            tool_input = use.get("input") or {}
+            args_hash = run_journal.tool_args_hash(tname, tool_input)
+            _journal(run, "tool_call", {
+                "tool_use_id": use["id"], "name": tname, "args_hash": args_hash,
+                "args_summary": _args_summary(tool_input), "iteration": iteration,
+            }, epoch)
             events.emit(sid, "tool_call", {"tool_use_id": use["id"], "name": tname,
                                            "input": use.get("input")})
             # ── 工具调用 span：经韧性层（重试/修复/降级/终止）后记画像 ──
             with recorder.span("tool_call", tname) as tspan:
-                result, is_error, meta = executor.run(ctx, tname, use.get("input"))
+                manifest = manifest_for(tname)
+                # 恢复幂等：非幂等工具的相同参数已完成过 → 复用记录结果，不重复副作用。
+                # 只读工具重试安全，不需要查日志。
+                reused = None
+                if run is not None and (manifest is None or not manifest.idempotent):
+                    reused = run_journal.find_completed_tool_result(run, tname, args_hash)
+                if reused is not None:
+                    is_error = bool(reused.get("is_error"))
+                    meta = {"recovered": True}
+                    if isinstance(reused.get("result_text"), str):
+                        text = reused["result_text"]
+                    else:
+                        text = json.dumps(
+                            {"recovered": True, "detail": "该工具已在此前执行完成，结果内容未保留"},
+                            ensure_ascii=False)
+                    # 为新的 tool_use_id 补齐结果事件：日志中不留"已调用未完成"的假象
+                    _journal(run, "tool_result", {
+                        "tool_use_id": use["id"], "name": tname, "is_error": is_error,
+                        "result_hash": reused.get("result_hash") or text_hash(text),
+                        "result_size": len(text), "result_text": text,
+                    }, epoch)
+                else:
+                    try:
+                        result, is_error, meta = executor.run(
+                            ctx, tname, tool_input, tool_use_id=use["id"])
+                    except ToolPaused as pause:
+                        approval = pause.approval
+                        tspan["attributes"].update({
+                            "tool": tname,
+                            "args_summary": _args_summary(tool_input),
+                            "paused": True,
+                            "policy": pause.decision.to_dict(),
+                        })
+                        _journal(run, "approval_required", {
+                            "approval_id": approval.pk,
+                            "tool": tname,
+                            "tool_use_id": use["id"],
+                            "args_hash": approval.args_hash,
+                            "risk": approval.risk,
+                            "effect": approval.effect,
+                            "reason": approval.reason,
+                            "expires_at": approval.expires_at.isoformat()
+                            if approval.expires_at else "",
+                            "policy_fingerprint": approval.policy_fingerprint,
+                        }, epoch)
+                        events.emit(sid, "approval_required", {
+                            "approval_id": approval.pk,
+                            "tool": tname,
+                            "tool_use_id": use["id"],
+                            "risk": approval.risk,
+                            "effect": approval.effect,
+                            "reason": approval.reason,
+                            "expires_at": approval.expires_at.isoformat()
+                            if approval.expires_at else "",
+                        })
+                        _flush_tool_proposals(sid, ctx, record, recorder)
+                        return "waiting_approval"
+                    text = json.dumps(result, ensure_ascii=False, default=str)[:MAX_RESULT_CHARS]
+                    _journal(run, "tool_result", {
+                        "tool_use_id": use["id"], "name": tname, "is_error": is_error,
+                        "result_hash": text_hash(text), "result_size": len(text),
+                        "result_text": text,
+                    }, epoch)
                 tspan["attributes"].update({
                     "tool": tname,
-                    "args_summary": _args_summary(use.get("input")),
+                    "args_summary": _args_summary(tool_input),
                     "is_error": is_error,
                     **meta,
                 })
@@ -746,10 +1165,10 @@ def _loop(record, session, recorder):
                 advance_plan_for_tool(session, tname, is_error)
             except Exception:  # noqa: BLE001
                 logger.exception("计划步骤推进失败 session=%s", sid)
-            text = json.dumps(result, ensure_ascii=False, default=str)[:MAX_RESULT_CHARS]
             results.append({"type": "tool_result", "tool_use_id": use["id"], "content": text,
                             **({"is_error": True} if is_error else {})})
             events.emit(sid, "tool_result", {"tool_use_id": use["id"], "name": tname, "is_error": is_error})
+        _assert_lease(run, epoch)
         tool_message = _save(session, MessageRole.TOOL, results, record)
         tree = _tree_sync(session, MessageRole.TOOL, results, tree=tree)
         tree_dirty = tree_dirty or tree is not None
@@ -791,20 +1210,39 @@ def run_assistant_turn(record_id):
         return {"outcome": "duplicate"}
     recorder = TraceRecorder(session.pk)
     recorder.start_turn()
+    run, epoch, heartbeat = None, None, None
+    try:
+        run = ensure_run(record, session)
+        epoch = run_journal.acquire_lease(run)
+        heartbeat = run_journal.start_heartbeat(run, epoch)
+    except Exception:  # noqa: BLE001 — 运行身份/租约失败不影响本轮
+        logger.exception("AssistantRun 初始化失败 task=%s", record.pk)
+        run, epoch, heartbeat = None, None, None
     outcome, error = "cancelled", ""
+    fenced = False
     try:
         _consume_queued_instructions(session, record)
-        outcome = _loop(record, session, recorder)
+        outcome = _loop(record, session, recorder, run=run, epoch=epoch)
+    except run_journal.RunFencedError:
+        # 租约已被新 worker 接管：旧执行者不再收尾（绝不覆盖新 owner 的状态/事件）
+        fenced = True
+        outcome = "fenced"
+        logger.warning("运行租约已被接管，旧 worker 停止 task=%s", record.pk)
     except Exception as exc:  # noqa: BLE001 — 错误写入 TaskRecord 与事件流，不再外抛
         logger.exception("助手轮次失败 TaskRecord#%s", record.pk)
         outcome, error = "error", str(exc)[:2000]
         events.emit(session.pk, "error", {"detail": str(exc)[:500]})
     finally:
-        # 本执行者从 PENDING 抢到 RUNNING 即拥有轮次（含 loop 内被用户取消的正常路径，
-        # _finish 对 CANCELLED 不改写状态、只补 completed_at/eval/trace）。
-        _finish(record, session, outcome, error, recorder)
-        events.emit(session.pk, "done", {"outcome": outcome,
-                                         "triggered_by": triggered_by(session.user_id, session.play)})
+        if heartbeat is not None:
+            heartbeat.set()
+        if not fenced:
+            # 本执行者从 PENDING 抢到 RUNNING 即拥有轮次（含 loop 内被用户取消的正常路径，
+            # _finish 对 CANCELLED 不改写状态、只补 completed_at/eval/trace）。
+            _finish(record, session, outcome, error, recorder, run=run, epoch=epoch)
+            if outcome != "waiting_approval":
+                events.emit(session.pk, "done", {"outcome": outcome,
+                                                 "triggered_by": triggered_by(session.user_id, session.play)})
+        run_journal.release_lease(run, epoch)
     return {"outcome": outcome}
 
 
@@ -831,14 +1269,20 @@ def _settle_memory_records(session, record):
         logger.exception("轮次记忆沉淀失败 session=%s", session.pk)
 
 
-def _finish(record, session, outcome, error, recorder):
+def _finish(record, session, outcome, error, recorder, run=None, epoch=None):
     by = triggered_by(session.user_id, session.play)  # 写操作触发者归因（任务 5.1）
+    waiting = outcome == "waiting_approval"
     record.refresh_from_db(fields=["status", "cost"])
     if record.status != TaskStatus.CANCELLED:
-        status = TaskStatus.FAILED if outcome == "error" else (
-            TaskStatus.CANCELLED if outcome == "cancelled" else TaskStatus.SUCCESS)
-        TaskRecord.objects.filter(pk=record.pk).update(
-            status=status, completed_at=timezone.now(), error_message=error)
+        if waiting:
+            TaskRecord.objects.filter(pk=record.pk).update(
+                status=TaskStatus.WAITING_APPROVAL, completed_at=None,
+                error_message="")
+        else:
+            status = TaskStatus.FAILED if outcome == "error" else (
+                TaskStatus.CANCELLED if outcome == "cancelled" else TaskStatus.SUCCESS)
+            TaskRecord.objects.filter(pk=record.pk).update(
+                status=status, completed_at=timezone.now(), error_message=error)
     else:
         TaskRecord.objects.filter(pk=record.pk).update(completed_at=timezone.now())
     # output_summary（含 outcome）先于 eval 写入并刷新：turn_end 指标须读到终态
@@ -848,20 +1292,46 @@ def _finish(record, session, outcome, error, recorder):
     record.refresh_from_db(fields=["status", "cost", "output_summary"])
     # turn_end eval 先于 recorder.finish() 运行：eval 结果通过 recorder.add_eval
     # 进入本次 trace 的 evals 段（finish 返回 dict 引用 self.evals 列表）。
-    try:
-        eval_hooks.run_evals(eval_hooks.TURN_END, session.pk, {
-            "session": session, "record": record, "trace_recorder": recorder,
-        })
-    except Exception:  # noqa: BLE001
-        logger.exception("turn_end eval 触发失败")
+    if not waiting:
+        try:
+            eval_hooks.run_evals(eval_hooks.TURN_END, session.pk, {
+                "session": session, "record": record, "trace_recorder": recorder,
+            })
+        except Exception:  # noqa: BLE001
+            logger.exception("turn_end eval 触发失败")
     trace = recorder.finish(outcome)
+    if run is not None:
+        # trace 关联 run_id：回放/审计可从 trace 反查运行日志
+        trace["run_id"] = run.pk
     TaskRecord.objects.filter(pk=record.pk).update(
         output_summary={"outcome": outcome, "session_id": session.pk, "trace": trace,
                         "triggered_by": by})
     record.output_summary = {"outcome": outcome, "session_id": session.pk, "trace": trace,
                              "triggered_by": by}
+    if run is not None:
+        # 终态事件 + 强制快照（恢复视图覆盖到最后一件事）
+        totals = trace.get("totals") or {}
+        mode = ((run.run_spec or {}).get("config") or {}).get("mode", "")
+        if outcome == "error":
+            _journal(run, "run_failed", {"error": (error or "")[:500],
+                                         "recoverable": False}, epoch)
+        elif outcome == "cancelled":
+            _journal(run, "run_cancelled", {}, epoch)
+        elif not waiting:
+            _journal(run, "run_finished", {
+                "outcome": outcome,
+                "cost": str(record.cost or 0),
+                "tool_calls": totals.get("tool_calls", 0),
+                "model_calls": totals.get("model_calls", 0),
+                "mode": mode,
+            }, epoch)
+        try:
+            run_journal.write_snapshot(run)
+        except Exception:  # noqa: BLE001 — 快照失败不影响收尾
+            logger.exception("运行终态快照写入失败 run=%s", run.pk)
     # Phase 2.2: 成功且有提案的轮次沉淀经验（失败静默，不影响轮次收尾）
-    _learn_from_turn(session, record)
+    if not waiting:
+        _learn_from_turn(session, record)
     # Phase 3.4 轨道 2: 成功且含确认信号的轮次沉淀结构化记忆（失败静默）
     if outcome == "done":
         _settle_memory_records(session, record)

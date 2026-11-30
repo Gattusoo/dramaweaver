@@ -147,6 +147,9 @@ def tool_specs():
     # layered-memory D3：开关关闭时结构化记忆工具不进工具面
     if not getattr(_dj_settings, "ENABLE_LAYERED_MEMORY", False):
         specs = [s for s in specs if s["name"] not in ("memory_record_save", "memory_record_search")]
+    # 变更集：默认关闭，工具面与既有单提案流程零变化
+    if not getattr(_dj_settings, "ENABLE_CHANGE_SETS", False):
+        specs = [s for s in specs if s["name"] != "propose_change_set"]
     return specs
 
 
@@ -598,6 +601,36 @@ def propose_character_create(ctx, summary, **fields):
         ctx.session, ctx.message, ProposalKind.CHARACTER_CREATE, payload=fields, summary=summary))
 
 
+@tool("propose_change_set",
+      "把多条内容修改合并为一个原子变更集：一次预览、一次审批、全有或全无；"
+      "适用于跨场景/镜头/角色的协同修改。生成请求固定最后执行，异步失败不回滚内容",
+      {"operations": {"type": "array", "minItems": 2, "maxItems": 20,
+                      "items": {"type": "object",
+                                "properties": {
+                                    "kind": {"type": "string", "enum": list(ProposalKind.values)},
+                                    "args": {"type": "object", "additionalProperties": True},
+                                },
+                                "required": ["kind", "args"]}},
+       "summary": _SUMMARY}, ["operations", "summary"])
+def propose_change_set(ctx, operations, summary):
+    if not _change_sets_enabled():
+        raise ToolError("变更集未启用")
+    from .change_sets import ChangeSetError, create_change_set
+    try:
+        change_set = create_change_set(ctx.session, ctx.message, operations, summary)
+    except ChangeSetError as exc:
+        raise ToolError(str(exc)) from exc
+    proposals = list(change_set.proposals.order_by("position"))
+    ctx.proposals.extend(proposals)
+    return {
+        "change_set_id": change_set.pk, "status": change_set.status,
+        "proposal_ids": [p.pk for p in proposals],
+        "impacted_asset_count": len(change_set.impacted_asset_ids or []),
+        "cost_estimate": change_set.cost_estimate,
+        "note": "变更集需用户整体确认后一次应用；请勿声称已修改",
+    }
+
+
 # ── 查询（D8）──────────────────────────────────────────────────────────────
 
 @tool("get_shot", "镜头详情：全部字段、音效，以及图片 / 配音 / 分镜素材的最新版本与状态",
@@ -980,6 +1013,11 @@ def web_fetch(ctx, url, max_chars=None):
 def _inspiration_enabled():
     from django.conf import settings as _dj_settings
     return bool(getattr(_dj_settings, "ENABLE_INSPIRATION_LIBRARY", False))
+
+
+def _change_sets_enabled():
+    from django.conf import settings as _dj_settings
+    return bool(getattr(_dj_settings, "ENABLE_CHANGE_SETS", False))
 
 
 @tool("inspiration_save",

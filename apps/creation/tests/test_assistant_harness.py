@@ -101,7 +101,8 @@ class ResilienceTests(AssistantFixtureMixin, TestCase):
         self.addCleanup(self._sleep.stop)
 
     def executor(self, **kw):
-        return ToolExecutor(_budget(**kw), self.session.pk)
+        # 韧性层单测使用未登记合成工具；策略引擎默认 fail-closed，这里显式关闭。
+        return ToolExecutor(_budget(**kw), self.session.pk, enforce_policy=False)
 
     def run_tool(self, name, args, **kw):
         return self.executor(**kw).run(self.ctx(), name, args)
@@ -530,7 +531,7 @@ class Phase1ExecutorRobustTests(AssistantFixtureMixin, TestCase):
         b = {"max_tool_attempts": 3, "max_total_tool_attempts": 10,
              "tool_retry_backoff_ms": 0, "max_tool_calls": 20}
         b.update(kw)
-        return ToolExecutor(b, self.session.pk)
+        return ToolExecutor(b, self.session.pk, enforce_policy=False)
 
     def test_malformed_args_return_is_error_not_raise(self):
         """8.2：executor.run 对 '--5' 返回 is_error 结果而非抛异常。"""

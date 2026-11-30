@@ -38,6 +38,24 @@ class ProposalStatus(models.TextChoices):
     APPLIED = "APPLIED", "已应用"
     DISCARDED = "DISCARDED", "已丢弃"
     STALE = "STALE", "已过期"
+    ROLLED_BACK = "ROLLED_BACK", "已回滚"
+
+
+class ChangeSetStatus(models.TextChoices):
+    PENDING = "PENDING", "待审批"
+    APPLIED = "APPLIED", "已应用"
+    DISCARDED = "DISCARDED", "已丢弃"
+    ROLLED_BACK = "ROLLED_BACK", "已回滚"
+    STALE = "STALE", "已过期"
+
+
+class ApprovalStatus(models.TextChoices):
+    PENDING = "PENDING", "待审批"
+    APPROVED = "APPROVED", "已批准"
+    REJECTED = "REJECTED", "已拒绝"
+    EXPIRED = "EXPIRED", "已过期"
+    CONSUMED = "CONSUMED", "已消费"
+    CANCELLED = "CANCELLED", "已取消"
 
 
 class AssistantSession(models.Model):
@@ -88,11 +106,200 @@ class AssistantMessage(models.Model):
         verbose_name_plural = "助手消息"
 
 
+class AssistantRun(models.Model):
+    """一轮助手运行的身份与契约快照（P1-2 第一阶段）。
+
+    RunSpec 只在这里持久化，不写 TaskRecord.input_summary：后者会在重派/
+    恢复克隆时被复制，且不适合承载每轮运行契约。状态仍以 TaskRecord 为准；
+    事件日志与 lease 在第二阶段使用，本阶段先把字段结构建齐。
+    """
+    task_record = models.OneToOneField("creation.TaskRecord", on_delete=models.CASCADE,
+                                       related_name="assistant_run")
+    session = models.ForeignKey(AssistantSession, on_delete=models.CASCADE, related_name="runs")
+    play = models.ForeignKey("creation.Play", on_delete=models.CASCADE, related_name="assistant_runs")
+    run_spec = models.JSONField("运行契约", null=True, blank=True)
+    run_spec_hash = models.CharField("契约hash", max_length=64, blank=True)
+    last_seq = models.PositiveIntegerField("最大事件序号", default=0)
+    lease_owner = models.CharField("租约持有者", max_length=200, null=True, blank=True)
+    lease_expires_at = models.DateTimeField("租约到期", null=True, blank=True)
+    lease_epoch = models.PositiveIntegerField("租约代数", default=0)
+    idempotency_key = models.CharField("幂等键", max_length=200, unique=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "shortplay_assistant_run"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["session", "created_at"], name="idx_run_session_created"),
+            models.Index(fields=["play", "created_at"], name="idx_run_play_created"),
+        ]
+        verbose_name = "助手运行"
+        verbose_name_plural = "助手运行"
+
+    def __str__(self):
+        return f"运行#{self.pk} task#{self.task_record_id}"
+
+
+class AssistantRunEvent(models.Model):
+    """单轮运行的持久事件（P1-2 第二阶段）。
+
+    事件在 run 内以从 1 递增的 seq 唯一排序（unique(run_id, seq)）；
+    type 走白名单，payload 只保留该类型允许的脱敏字段，超限截断并标记
+    truncated。Journal 是事实源，实时流只是加速器：客户端按 after_seq 补齐。
+    """
+    run = models.ForeignKey(AssistantRun, on_delete=models.CASCADE, related_name="events")
+    seq = models.PositiveIntegerField("序号")
+    type = models.CharField("事件类型", max_length=40)
+    payload = models.JSONField("载荷", default=dict)
+    schema_version = models.PositiveSmallIntegerField("schema版本", default=1)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+
+    class Meta:
+        db_table = "shortplay_assistant_run_event"
+        ordering = ["run", "seq"]
+        constraints = [
+            models.UniqueConstraint(fields=["run", "seq"], name="uniq_run_event_seq"),
+        ]
+        indexes = [
+            models.Index(fields=["run", "created_at"], name="idx_run_event_created"),
+            models.Index(fields=["created_at"], name="idx_run_event_created_at"),
+        ]
+        verbose_name = "助手运行事件"
+        verbose_name_plural = "助手运行事件"
+
+    def __str__(self):
+        return f"run#{self.run_id} #{self.seq} {self.type}"
+
+
+class AssistantRunSnapshot(models.Model):
+    """运行快照（P1-2 第二阶段）：覆盖到 last_seq 的可恢复状态。
+
+    只存执行事实（已完成工具调用、待审批、计划游标、预算），不存
+    prompt/模型输出正文。state 保持 JSON 可读，恢复时从快照继续重放事件。
+    """
+    run = models.OneToOneField(AssistantRun, on_delete=models.CASCADE, related_name="snapshot")
+    last_seq = models.PositiveIntegerField("覆盖事件序号", default=0)
+    state = models.JSONField("快照状态", default=dict)
+    context_digest = models.CharField("上下文hash", max_length=64, blank=True)
+    plan_digest = models.CharField("计划hash", max_length=64, blank=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "shortplay_assistant_run_snapshot"
+        verbose_name = "助手运行快照"
+        verbose_name_plural = "助手运行快照"
+
+    def __str__(self):
+        return f"run#{self.run_id} @{self.last_seq}"
+
+
+class AssistantApproval(models.Model):
+    """执行审批（Harness P1-1）。
+
+    内容写入继续走 AssistantProposal；直接副作用/付费/外部动作在执行前由
+    PolicyEngine 返回 ask，并在这里生成一次性审批。审批绑定到 run 内的
+    tool_use_id，参数/策略/付款方变化后旧审批作废。
+    """
+    SCOPE_ONCE = "once"
+
+    run = models.ForeignKey(AssistantRun, on_delete=models.CASCADE, related_name="approvals")
+    session = models.ForeignKey(AssistantSession, on_delete=models.CASCADE,
+                                related_name="approvals")
+    play = models.ForeignKey("creation.Play", on_delete=models.CASCADE,
+                             related_name="assistant_approvals")
+    tool_name = models.CharField("工具名", max_length=100)
+    tool_use_id = models.CharField("工具调用ID", max_length=200)
+    assistant_message = models.ForeignKey(AssistantMessage, on_delete=models.SET_NULL,
+                                          null=True, blank=True, related_name="tool_approvals")
+    args_hash = models.CharField("校验后参数hash", max_length=64)
+    args_summary = models.JSONField("参数摘要", default=dict, blank=True)
+    risk = models.CharField("风险", max_length=20, default="high")
+    effect = models.CharField("作用", max_length=20, default="write")
+    stage = models.CharField("确认阶段", max_length=20, default="execution")
+    status = models.CharField("状态", max_length=20, choices=ApprovalStatus.choices,
+                              default=ApprovalStatus.PENDING)
+    scope = models.CharField("授权范围", max_length=20, default=SCOPE_ONCE)
+    policy_fingerprint = models.CharField("策略指纹", max_length=64, blank=True)
+    payer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                              related_name="+")
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                     null=True, blank=True, related_name="+")
+    reason = models.CharField("决策理由", max_length=500, blank=True)
+    requested_at = models.DateTimeField("创建时间", auto_now_add=True)
+    expires_at = models.DateTimeField("过期时间")
+    decided_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                   null=True, blank=True, related_name="+")
+    decided_at = models.DateTimeField("决策时间", null=True, blank=True)
+    decision_reason = models.TextField("审批意见", blank=True, default="")
+    consumed_at = models.DateTimeField("开始执行时间", null=True, blank=True)
+    resume_seq = models.PositiveBigIntegerField("恢复事件序号", null=True, blank=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "shortplay_assistant_approval"
+        ordering = ["-requested_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["run", "tool_use_id"],
+                                    name="uniq_run_tool_use_approval"),
+        ]
+        indexes = [
+            models.Index(fields=["session", "status", "expires_at"],
+                         name="idx_approval_session_status"),
+            models.Index(fields=["run", "status"], name="idx_approval_run_status"),
+            models.Index(fields=["payer", "status"], name="idx_approval_payer_status"),
+        ]
+        verbose_name = "助手执行审批"
+        verbose_name_plural = "助手执行审批"
+
+    def __str__(self):
+        return f"审批#{self.pk} {self.tool_name}/{self.tool_use_id} {self.status}"
+
+
+class AssistantChangeSet(models.Model):
+    """助手原子变更集：一组必须同时生效的内容提案。
+
+    提案仍是唯一的写入单元；变更集只负责聚合审批、原子应用与回滚。
+    """
+    session = models.ForeignKey(AssistantSession, on_delete=models.CASCADE, related_name="change_sets")
+    message = models.ForeignKey(AssistantMessage, on_delete=models.SET_NULL, null=True, blank=True,
+                                related_name="change_sets")
+    play = models.ForeignKey("creation.Play", on_delete=models.CASCADE, related_name="assistant_change_sets")
+    summary = models.TextField("变更说明", blank=True)
+    status = models.CharField("状态", max_length=20, choices=ChangeSetStatus.choices,
+                              default=ChangeSetStatus.PENDING)
+    impacted_asset_ids = models.JSONField("受影响资产", default=list)
+    cost_estimate = models.JSONField("费用估算", default=dict)
+    applied_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                   related_name="+")
+    applied_at = models.DateTimeField("应用时间", null=True, blank=True)
+    rolled_back_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                       related_name="+")
+    rolled_back_at = models.DateTimeField("回滚时间", null=True, blank=True)
+    result = models.JSONField("结果", default=dict, blank=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+
+    class Meta:
+        db_table = "shortplay_assistant_change_set"
+        ordering = ["-created_at"]
+        verbose_name = "助手变更集"
+        verbose_name_plural = "助手变更集"
+
+    def __str__(self):
+        return self.summary or f"变更集#{self.pk}"
+
+
 class AssistantProposal(models.Model):
     session = models.ForeignKey(AssistantSession, on_delete=models.CASCADE, related_name="proposals")
     message = models.ForeignKey(AssistantMessage, on_delete=models.SET_NULL, null=True, blank=True,
                                 related_name="proposals")
     play = models.ForeignKey("creation.Play", on_delete=models.CASCADE, related_name="assistant_proposals")
+    # 原子变更集：组内提案统一审批；单提案端点会拒绝 PENDING 变更集子提案
+    change_set = models.ForeignKey(AssistantChangeSet, on_delete=models.SET_NULL, null=True, blank=True,
+                                   related_name="proposals")
+    position = models.PositiveSmallIntegerField("组内顺序", default=0)
     kind = models.CharField("类型", max_length=20, choices=ProposalKind.choices)
     target_asset = models.ForeignKey("creation.Asset", on_delete=models.SET_NULL, null=True, blank=True,
                                      related_name="+")
@@ -120,6 +327,8 @@ class AssistantProposal(models.Model):
     applied_at = models.DateTimeField("应用时间", null=True, blank=True)
     # 生成请求 apply 后派发的任务：{"task_record_ids": [...]}
     result = models.JSONField("应用结果", default=dict, blank=True)
+    # 变更集应用时捕获的 {"pre": ..., "post": ...}，供回滚校验与反向执行
+    applied_snapshot = models.JSONField("应用快照", default=dict, blank=True)
     # Phase 2.4 提案树：父提案（提案链）与同组备选（多方案生成）
     parent = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True,
                                related_name="children")

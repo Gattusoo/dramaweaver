@@ -34,6 +34,8 @@ class TaskStatus(models.TextChoices):
     # 工作台 Stage C1（design D2）：本地执行付费请求已受理后崩溃——不自动重放，
     # 等用户持一次性恢复令牌确认后创建关联新执行。
     RECOVERY_REQUIRED = "RECOVERY_REQUIRED", "待恢复确认"
+    # Harness P1-1：执行审批暂停。非终态、非空闲；worker/lease 已释放。
+    WAITING_APPROVAL = "WAITING_APPROVAL", "等待审批"
 
 
 class ReviewPoint(models.TextChoices):

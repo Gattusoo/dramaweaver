@@ -28,8 +28,9 @@ from .novel import (
 
 # 助手模型：保持原 shortplay/models.py 末尾的导入方式
 from apps.creation.assistant.models import (  # noqa: E402,F401
-    AgentCommunication, AgentRole, AssistantMemory, AssistantMessage, AssistantProposal,
-    AssistantSession, CharacterVersion, CommunicationKind, ExperimentStatus, ScriptVersion,
+    AgentCommunication, AgentRole, AssistantChangeSet, AssistantMemory, AssistantMessage,
+    AssistantProposal, AssistantRun, AssistantRunEvent, AssistantRunSnapshot, AssistantSession,
+    ChangeSetStatus, CharacterVersion, CommunicationKind, ExperimentStatus, ScriptVersion,
     SkillLibrary, SkillScope, SkillType, StrategyExperiment,
 )
 
@@ -59,8 +60,9 @@ __all__ = [
     # timeline（多轨剪辑，2026-11-24 组 6）
     "Clip", "Composition", "Track", "TrackKind",
     # assistant
-    "AgentCommunication", "AgentRole", "AssistantMemory", "AssistantMessage",
-    "AssistantProposal", "AssistantSession", "CharacterVersion", "CommunicationKind",
+    "AgentCommunication", "AgentRole", "AssistantChangeSet", "AssistantMemory", "AssistantMessage",
+    "AssistantProposal", "AssistantRun", "AssistantRunEvent", "AssistantRunSnapshot",
+    "AssistantSession", "ChangeSetStatus", "CharacterVersion", "CommunicationKind",
     "ExperimentStatus", "ScriptVersion", "SkillLibrary", "SkillScope", "SkillType",
     "StrategyExperiment",
 ]

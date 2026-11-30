@@ -1,6 +1,7 @@
 # 短剧Agent独特需求设计方案
 
 > 目标：设计短剧agent的独特功能，这些功能是成熟harness agent（Pi/Claude Code/Codex）没有的，但对短剧创作至关重要。
+> 2026-11-29 更新：跨 harness 的可迭代经验与决策记录见 `docs/harness/README.md`。
 
 ---
 

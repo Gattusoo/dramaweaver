@@ -482,6 +482,17 @@ ENABLE_VISION_UNDERSTANDING = _env(
 # 短剧 P1：多方案生成（Phase 2.4）。提案树与剧本版本 API 无额外副作用，始终可用（受权限约束）
 ENABLE_MULTI_PROPOSAL = _env("ENABLE_MULTI_PROPOSAL", "false").lower() in ("1", "true", "yes", "on")
 
+# 原子变更集（2026-11-29-backend-assistant-change-set）：默认关闭。
+# 关闭时 propose_change_set 不进工具面、system prompt 不变；REST 端点仍可读/操作已有数据。
+ENABLE_CHANGE_SETS = _env("ENABLE_CHANGE_SETS", "false").lower() in ("1", "true", "yes", "on")
+
+# Harness P0-1：工具清单 profile 影子过滤（默认关闭，关闭时工具面零变化）。
+# 开启后按 HARNESS_TOOL_PROFILE 过滤；未知 profile fail-closed 为空工具面。
+# P0 默认 admin 仅验证接线，P1-3 再按会话/任务选择 profile。
+ENABLE_HARNESS_TOOL_PROFILES = _env(
+    "ENABLE_HARNESS_TOOL_PROFILES", "false").lower() in ("1", "true", "yes", "on")
+HARNESS_TOOL_PROFILE = (_env("HARNESS_TOOL_PROFILE", "admin") or "admin").strip().lower()
+
 # Phase 1.3: 上下文压缩（Pi Agent式）：接近上下文上限时自动压缩历史为摘要
 ENABLE_CONTEXT_COMPACTION = _env("ENABLE_CONTEXT_COMPACTION", "false").lower() in ("1", "true", "yes", "on")
 
@@ -522,6 +533,28 @@ WEB_FETCH_MAX_BYTES = int(_env("WEB_FETCH_MAX_BYTES", "65536"))
 ENABLE_REALTIME_EVENTS = _env("ENABLE_REALTIME_EVENTS", "false").lower() in ("1", "true", "yes", "on")
 # 每轮运行中指令队列上限：超出返回冲突（queue_full）
 TURN_QUEUE_MAX = int(_env("TURN_QUEUE_MAX", "3"))
+
+# P1-2 第二阶段：运行事件日志、快照与租约（journal 是事实源，实时流只是加速器）
+# 事件保留天数：只清理终态 run 的过期事件，快照与 run 摘要保留
+ASSISTANT_RUN_EVENT_RETENTION_DAYS = int(_env("ASSISTANT_RUN_EVENT_RETENTION_DAYS", "30") or 30)
+# 快照触发：每 N 个事件或 N 秒（先到者）
+ASSISTANT_RUN_SNAPSHOT_EVENTS = int(_env("ASSISTANT_RUN_SNAPSHOT_EVENTS", "50") or 50)
+ASSISTANT_RUN_SNAPSHOT_SECONDS = int(_env("ASSISTANT_RUN_SNAPSHOT_SECONDS", "300") or 300)
+# 单事件 payload 上限（字节）：超限截断并标记 truncated
+ASSISTANT_RUN_EVENT_PAYLOAD_MAX_BYTES = int(
+    _env("ASSISTANT_RUN_EVENT_PAYLOAD_MAX_BYTES", "65536") or 65536)
+# 运行租约：worker 崩溃后到期可接管；epoch 作为 fencing token
+ASSISTANT_RUN_LEASE_SECONDS = int(_env("ASSISTANT_RUN_LEASE_SECONDS", "60") or 60)
+ASSISTANT_RUN_LEASE_HEARTBEAT_SECONDS = int(
+    _env("ASSISTANT_RUN_LEASE_HEARTBEAT_SECONDS", "15") or 15)
+
+# P1-1 工具权限与执行审批：interactive 允许人批准；unattended 下所有 ask
+# 直接 deny（approval_unavailable），适用于定时/批处理/系统触发。
+ASSISTANT_APPROVAL_MODE = (_env("ASSISTANT_APPROVAL_MODE", "interactive") or "interactive").lower()
+ASSISTANT_APPROVAL_TTL_SECONDS = int(
+    _env("ASSISTANT_APPROVAL_TTL_SECONDS", "900") or 900)
+# 部署级硬拒绝工具（逗号分隔）；与 manifest 无关，命中即 deny。
+ASSISTANT_POLICY_DENY_TOOLS = _env("ASSISTANT_POLICY_DENY_TOOLS", "")
 
 # Phase 3.4 轨道2: 分层记忆与项目记忆整合（重要性感知压缩 + MemoryRecord 结构化
 # 跨会话层 + L1-L4 分层检索 + 轮次收尾沉淀）。关闭时各路径与现状逐项一致。

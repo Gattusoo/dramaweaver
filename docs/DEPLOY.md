@@ -118,13 +118,33 @@ logs/
   "expire-stale-holds": {
       "task": "shortplay.billing.expire_stale_holds",
       "schedule": 900.0,
+  },
+  "prune-run-events": {
+      "task": "shortplay.assistant.prune_run_events",
+      "schedule": 86400.0,  # 每日一次；只删终态 run 超过保留期的事件
+  },
+  "expire-stale-approvals": {
+      "task": "shortplay.assistant.expire_stale_approvals",
+      "schedule": 60.0,  # 执行审批过期清扫（各 API/恢复入口也有惰性判定）
   }
   ```
 
   local 模式无 beat 进程、不做回收——hold 不会消失但 settle/refund 幂等，任务终态
-  对账不受影响（余额显示长期冻结，重启数据库可清）。
+  对账不受影响（余额显示长期冻结，重启数据库可清）。执行审批在各入口惰性过期，
+  无需 beat 也能收敛。
 - 供应商并发限流已租约化（`RATE_LIMIT_LEASE_SECONDS`，默认 600s）：进程崩溃泄漏的
   限流槽位到租约期由后续请求自动回收，不再依赖 600s 空闲清零。
+
+### 工具执行审批（P1-1）
+
+- `ASSISTANT_APPROVAL_MODE`：默认 `interactive`；设为 `unattended` 时所有 `ask` 直接
+  deny（`approval_unavailable`），适用于定时/批处理/系统触发，绝不产生无人能批的 pending。
+- `ASSISTANT_APPROVAL_TTL_SECONDS`：待审批有效期，默认 900 秒；过期后任务 FAILED、
+  审批 EXPIRED，工具不执行。
+- `ASSISTANT_POLICY_DENY_TOOLS`：部署级硬拒绝工具（逗号分隔），命中即 deny。
+- 审批只允许付款方（BYO 下为 `session.user`）批准/拒绝；短剧其他成员与管理员只读。
+- shared 建议每分钟调度 `shortplay.assistant.expire_stale_approvals`；local 无 beat 时
+  发送消息、会话详情、恢复与审批列表入口都会惰性清理过期审批。
 
 ## 3. 初始化基础数据
 
