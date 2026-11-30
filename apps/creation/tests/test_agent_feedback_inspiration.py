@@ -462,6 +462,19 @@ class InspirationRunnerE2ETests(TestCase):
         with patch("apps.ai_gateway.gateway.AIGateway", return_value=gw):
             runner_mod.run_assistant_turn(record.pk)
         record.refresh_from_db()
+        # inspiration_save 属 execution 直写：先暂停等待审批，批准后恢复执行
+        self.assertEqual(record.status, TaskStatus.WAITING_APPROVAL)
+        from apps.creation.assistant import approvals, run_journal
+        from apps.creation.assistant.models import AssistantApproval, AssistantRun
+        approval = AssistantApproval.objects.get(run__task_record=record)
+        approvals.decide(approval, user=alice, decision="approved")
+        run = AssistantRun.objects.get(task_record=record)
+        with patch("apps.creation.assistant.run_journal._dispatch_turn"):
+            result = run_journal.resume_run(run)
+        self.assertEqual(result["status"], 202, result)
+        with patch("apps.ai_gateway.gateway.AIGateway", return_value=gw):
+            runner_mod.run_assistant_turn(record.pk)
+        record.refresh_from_db()
         self.assertEqual(record.status, TaskStatus.SUCCESS)
         rec = Inspiration.objects.get()
         self.assertEqual((rec.content, rec.source, rec.rating),

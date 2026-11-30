@@ -12,8 +12,9 @@ import json
 
 from django.test import TestCase, override_settings
 
-from apps.creation.assistant import events, registry as R
-from apps.creation.assistant.models import MessageRole, ToolRegistry, ToolType
+from apps.creation.assistant import approvals, events, registry as R, run_journal
+from apps.creation.assistant.models import (AssistantApproval, AssistantRun, MessageRole,
+                                            ToolRegistry, ToolType)
 from apps.creation.assistant.runner import _save, run_assistant_turn
 from apps.creation.models import TaskRecord, TaskStatus, TaskType
 
@@ -122,6 +123,17 @@ class RunnerRegistryIntegrationTests(AssistantFixtureMixin, TestCase):
         ])
         # 限预算：max_tool_calls=3（链 1 + 两步 2 恰好耗尽，第 2 轮模型仍可回复）
         record = self.turn(gw)
+        # chain_tools 无主机白名单：execution 阶段需人工审批，批准后恢复执行
+        self.assertEqual(record.status, TaskStatus.WAITING_APPROVAL, record.output_summary)
+        approval = AssistantApproval.objects.get(run__task_record=record)
+        approvals.decide(approval, user=self.alice, decision="approved")
+        run = AssistantRun.objects.get(task_record=record)
+        with patch("apps.creation.assistant.run_journal._dispatch_turn"):
+            result = run_journal.resume_run(run)
+        self.assertEqual(result["status"], 202, result)
+        with patch("apps.ai_gateway.gateway.AIGateway", return_value=gw):
+            run_assistant_turn(record.pk)
+        record.refresh_from_db()
         self.assertEqual(record.status, TaskStatus.SUCCESS, record.output_summary)
         blocks = [b for m in gw.calls[1] for b in m.get("content", [])
                   if isinstance(b, dict)]
