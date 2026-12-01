@@ -8,7 +8,6 @@ conf/env.py
 .idea/
 .venv/
 .pytest_cache/
-.agents/
 
 # Python
 __pycache__/
@@ -27,5 +26,5 @@ db.sqlite3
 # 运行时用户数据
 media/
 
-# 规格与变更记录（本地保留，不入库）
-openspec/
+# 规格与变更记录、agent skills 自 2026-12-01 起入库
+# （原 openspec/、.agents/ ignore 已移除，防止再次被误忽略）
