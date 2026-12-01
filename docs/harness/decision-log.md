@@ -74,6 +74,62 @@
 - **影响**：HX-001、HX-006、HX-017；`run_journal.py`、runner、`assistant/runs` API、`AssistantRunEvent/Snapshot`。
 - **后续**：P1-1 审批与 P1-3 计划游标接入 snapshot 的 `pending_approvals` / `plan` 字段；真实 worker kill 的进程级验收留用户环境。
 
+### D-011 单一提问入口，升级 `ask_user` 而不新增第二工具
+
+- **决策**：模型可见提问入口只保留 `ask_user`；`ENABLE_PLAN_IR` 下升级为持久化 `AssistantInputRequest` + `WAITING_INPUT`，回答后从原 tool_use 批次恢复同一 run；不新增 `request_user_input`。
+- **理由**：Claude/Codex/Gemini/DSH/Pi 都只有一个提问入口；重复工具会让模型选择、manifest、恢复路径三处分叉。现有 `ask_user` 无持久实体，崩溃后无法知道在等什么。
+- **影响**：HX-019、HX-024；`2026-11-29-backend-harness-plan-ir`（P1-3b）。
+- **后续**：补跨重启恢复、重复回答幂等、无通道 fail-closed；`ENABLE_PLAN_IR=False` 保持旧行为。
+
+### D-012 计划在轮次开始可见，运行中不重建 system prompt
+
+- **决策**：计划语义摘要只在轮次开始时进入 system prompt；自动规划 bootstrap 必须在构建 prompt 之前；运行中进度走 `get_plan`/`update_plan` 结果；`submit_plan` 下一轮 execute 自然可见。
+- **理由**：Codex/Gemini/DSH/Pi 都把计划作为会话产物；运行中重建 prompt 会让模型契约与实际调用不一致，也没有调研先例。当前 `runner.py:946` 先构建 prompt、`:988` 才 bootstrap，同轮计划必然不可见。
+- **影响**：HX-020；`2026-11-29-backend-harness-plan-ir`（P1-3a/b）。
+- **后续**：计划段只放语义，不放易变 status；补同轮可见测试。
+
+### D-013 步骤绑定只用于 execute 副作用工具
+
+- **决策**：`plan` 模式只读且不要求 `plan_step_id`；`execute` 下副作用工具（effect != read 或 proposal/generate/memory/inspiration）必须绑定；只读工具可选绑定；`plan_step_id` 在 schema/hash/policy/handler/恢复路径统一剥离。
+- **理由**：调研没有“每次调用硬绑定步骤”的通行做法（Codex 未规定、Gemini 未描述、DSH todo 无 ID、Pi 软进度）。短剧的付费/不可逆动作需要更强约束，但不应扩大到只读研究。
+- **影响**：HX-022；`2026-11-29-backend-harness-plan-ir`（P1-3c）。
+- **后续**：错误码 `plan_step_required/unknown/dependency_unmet/tool_mismatch`；补 plan 模式不绑定测试。
+
+### D-014 计划工具必须进 manifest 与模式工具面
+
+- **决策**：新增 `planning` 类别并登记 `get_plan/update_plan/submit_plan`；新增 `tool_specs_for_mode`；plan 模式 = 只读（effect=read 且 cost=none）+ `ask_user/get_plan/submit_plan`；execute = 现有 profile + `get_plan/update_plan`，排除 `submit_plan`；未知工具 fail-closed。
+- **理由**：当前 `ToolExecutor` 对未知工具 fail-closed；不登记 manifest 会导致新工具不可用；工具面必须由 manifest 单一来源推导，避免策略/风险/审批漂移。
+- **影响**：HX-004、HX-005、HX-021；`2026-11-29-backend-harness-plan-ir`（P1-3b）。
+- **后续**：`missing_manifests()` 为空；`manifest_hash` 覆盖新工具；补模式工具面测试。
+
+### D-015 计划跟踪与自动规划解耦
+
+- **决策**：新增 `plan_tracking_enabled()`（`ENABLE_PLAN_IR` 或 `plan_mode != off`）；自动规划仍只看 `ENABLE_PLANNING`；`advance_plan_for_tool` 在 Plan Mode 下不依赖 `ENABLE_PLANNING`。
+- **理由**：当前 `planning.py:804` 只看 `ENABLE_PLANNING`；Plan Mode 下若用户关闭自动规划，计划永远不推进，硬约束失效。
+- **影响**：HX-022、HX-023；`2026-11-29-backend-harness-plan-ir`（P1-3c）。
+- **后续**：补 `ENABLE_PLANNING=False` + execute 的推进测试；advisory 旧启发式不变。
+
+### D-016 暂停态统一接入生命周期，计划拒绝继续规划
+
+- **决策**：新增 `WAITING_INPUT`、`WAITING_PLAN_APPROVAL`；`_finish`/`is_terminal`/`resume_run`/views/过期清扫全部接入；计划审批拒绝后恢复同一 run 的 `plan` 模式并回传 `plan_rejected`；过期/取消回 `off` + plan ABANDONED。
+- **理由**：只建表不接生命周期，等待态会被当成成功或可重派；计划审批不能用 `WAITING_APPROVAL` 混用，否则 `resume_run` 会误判 `approval_missing`。Gemini/DSH 的拒绝都留在 Plan Mode 并回传反馈。
+- **影响**：HX-019、HX-021、HX-026；`2026-11-29-backend-harness-plan-ir`（P1-3b）。
+- **后续**：补三等待态、普通消息 409、过期/取消、拒绝后再次 submit 的测试。
+
+### D-017 语义计划、进度投影、revision 历史三层存储
+
+- **决策**：`Plan.ir` 语义权威；`Plan.steps` 进度投影；`Plan.progress` 存游标/恢复动作/最近错误；`PlanRevision` 增加 `ir/revision_no/plan_hash`，`revision` 保留步骤快照；进度更新不创建 revision。
+- **理由**：语义 revision 与执行进度生命周期不同；`PlanProgress.recovery_action` 当前无字段可落，`PlanRevision.revision` 是 JSONField，不能靠同名整数字段解决。
+- **影响**：HX-023；`2026-11-29-backend-harness-plan-ir`（P1-3a/c）。
+- **后续**：旧计划 `ir=NULL` 降级 advisory；回填 `revision_no`；journal/snapshot 可重建。
+
+### D-018 宿主 outcome 终止，暂停工具独占批次
+
+- **决策**：`submit_plan` 设置 `ctx.plan_submitted`，runner 返回 `waiting_plan_approval`；不引入 Pi `control:{terminate:true}`；`submit_plan`/`ask_user` 必须独占 assistant 消息的 tool_use 批次；步骤上限统一 1..8。
+- **理由**：当前 runner 只认自己的 outcome；Pi control 对象没有消费者。暂停工具与副作用工具同批会在等待前执行副作用。`_normalize_steps` 当前 `raw[:7]` 与 validator 1..8 不一致。
+- **影响**：HX-024、HX-025；`2026-11-29-backend-harness-plan-ir`（P1-3b）。
+- **后续**：补 `*_must_be_solo`、`submit_plan` 批准/拒绝 tool_result、1..8 与 title/description 兼容测试。
+
 ---
 
 ## 拒绝/暂缓清单
@@ -88,6 +144,13 @@
 | R-006 | 40+ 工具全量暴露 | 不采纳 | 误选与上下文噪声 | 模型工具选择准确率显著提升 |
 | R-007 | Agent Loop 本身插件化（dsh 全插件） | 暂缓 | 当前 Django 单体收益低、复杂度高 | 多实现切换/多团队并行 |
 | R-008 | 直接修改内容数据（跳过提案） | 不采纳 | 破坏 stale/impacted/审批体系 | 无 |
+| R-009 | 新增 `request_user_input` 作为第二提问工具 | 不采纳 | 与 `ask_user` 语义重复，模型选择/恢复路径分叉 | 需要完全不同的输入协议且能证明无法复用 |
+| R-010 | 照搬 Pi `submit_plan` 的 `control:{terminate:true}` | 不采纳 | 当前宿主没有该协议消费者；用 `ctx.plan_submitted` + outcome | 引入通用控制协议时 |
+| R-011 | 每次工具调用都强制 `plan_step_id` | 不采纳 | 只读研究不需要；行业无硬绑定先例 | 只读步骤也需要成本/归因时 |
+| R-012 | 把 Plan Mode 当安全边界 | 不采纳 | 无 sandbox；模式只是协作姿态，安全靠工具面/策略/审批 | 引入 sandbox/多租户 |
+| R-013 | 用 Markdown 计划文件替代结构化 PlanIR | 不采纳 | 无法做审批哈希、步骤绑定、journal 折叠 | 需要人读文件工作流时 |
+| R-014 | 在聊天提问中收集 `secret`/凭据 | 不采纳 | 凭据走 credentials 能力；聊天答案落库/事件有泄露面 | 有专用加密输入通道时 |
+| R-015 | 运行中重建 system prompt 注入最新计划进度 | 不采纳 | 与 RunSpec/上下文冻结冲突；计划应作为会话产物 | 引入动态 prompt 协议时 |
 
 ---
 
@@ -97,6 +160,7 @@
 |------|------|----|----|------|
 | 2026-11-29 | HX-001 ~ HX-017 | — | 已立项/部分验证/已验证 | 首轮立项，映射 P0–P3 |
 | 2026-11-29 | HX-018 | — | 长期有效 | 反模式清单建立 |
+| 2026-12-01 | HX-019 ~ HX-026 | — | 已决策 | P1-3 阻塞项定向调研，映射 D-011 ~ D-018 |
 
 ---
 
@@ -105,6 +169,7 @@
 | 日期 | 范围 | 结论 | 产出 |
 |------|------|------|------|
 | 2026-11-29 | 首轮 harness 研究（Pi/Hermes/dsh/OpenClaw/Alma/Codex/Claude Code） | 形成 18 条经验与 10 个 OpenSpec 变更 | 本目录 + `openspec/changes/2026-11-29-*` |
+| 2026-12-01 | P1-3 阻塞项定向调研（Claude/Codex/Gemini/Pi/DSH/OpenAI Agents SDK/LangGraph） | 形成 HX-019 ~ HX-026、D-011 ~ D-018；确定 `ask_user` 单入口、执行期副作用绑定、暂停态生命周期、三层存储 | `docs/research/plan-ir-blocker-decisions.md`；P1-3 三件套 0/83 |
 
 ---
 
@@ -113,3 +178,4 @@
 - **v0.1（2026-11-29）**：建立经验库；18 条卡片；8 条决策；8 条拒绝/暂缓；映射 10 个 OpenSpec 变更。
 - **v0.2（2026-11-29）**：D-009 将 P0-2 并入 P1-2；HX-006 改由 P1-2 第一阶段落地。
 - **v0.3（2026-11-30）**：P1-2 第二阶段实施；新增 D-010（journal/恢复/幂等边界）与运维文档 `run-journal-operations.md`。
+- **v0.4（2026-12-01）**：P1-3 阻塞项定向调研；新增 HX-019 ~ HX-026、D-011 ~ D-018、R-009 ~ R-015；P1-3 三件套更新为 0/83。

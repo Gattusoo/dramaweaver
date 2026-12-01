@@ -1,6 +1,6 @@
 # Agent Harness 经验库
 
-> 版本：v0.1
+> 版本：v0.2（2026-12-01）
 > 建立：2026-11-29
 > 状态：Living document（持续迭代）
 > 适用：DramaWeaver / ShortPlayGenerating 后端 Agent Harness
@@ -111,6 +111,14 @@
 | HX-016 | 可观测、审计与回放 | 已采纳 | P2-3 | 已立项 |
 | HX-017 | 网页运行时替代 PTY | 已采纳 | P3-1 / P3-2 | 已立项 |
 | HX-018 | 反模式清单 | 不采纳 | — | 长期有效 |
+| HX-019 | 单一提问入口与持久化暂停 | 已采纳 | P1-3b | 已决策 |
+| HX-020 | 计划可见性：轮次开始注入 | 改造采纳 | P1-3a/b | 已决策 |
+| HX-021 | Plan Mode 是协作姿态，不是安全边界 | 已采纳 | P1-3b | 已决策 |
+| HX-022 | 步骤绑定只用于副作用工具 | 改造采纳 | P1-3c | 已决策 |
+| HX-023 | 计划/进度/revision 三层分离 | 已采纳 | P1-3a/c | 已决策 |
+| HX-024 | 暂停工具独占批次 | 已采纳 | P1-3b | 已决策 |
+| HX-025 | 宿主终止协议，不照搬 control 对象 | 改造采纳 | P1-3b | 已决策 |
+| HX-026 | 计划审批拒绝后继续规划 | 已采纳 | P1-3b | 已决策 |
 
 ## 7. 改进路线图
 
@@ -120,7 +128,7 @@
 | P0-2 | 已并入 `2026-11-29-backend-harness-event-journal` | HX-006 | 运行摘要与 RunSpec（P1-2 第一阶段） |
 | P1-1 | `2026-11-29-backend-harness-policy-approvals` | HX-007/008 | allow/ask/deny + 执行审批 |
 | P1-2 | `2026-11-29-backend-harness-event-journal` | HX-006/009/010 | 运行摘要、RunSpec、持久事件日志、恢复、幂等 |
-| P1-3 | `2026-11-29-backend-harness-plan-ir` | HX-011 | 计划 IR、执行约束、恢复动作 |
+| P1-3 | `2026-11-29-backend-harness-plan-ir` | HX-011/019/020/021/022/023/024/025/026 | 计划 IR、执行约束、恢复动作、持久化输入、计划审批 |
 | P2-1 | `2026-11-29-backend-harness-extension-hub` | HX-001/014/015 | 扩展协议、MCP、技能包、钩子 |
 | P2-2 | `2026-11-29-backend-harness-learning-governance` | HX-013 | 候选/版本/审核/回滚 |
 | P2-3 | `2026-11-29-backend-harness-observability` | HX-016 | 指标、审计、回放、告警 |
@@ -186,14 +194,18 @@
 | 重复副作用次数 | 0 | HX-010 |
 | 审批平均等待 | 可观测并下降 | HX-007/008 |
 | 计划步骤完成率 | 提升 | HX-011 |
+| 计划同轮可见率 | 100% | HX-020 |
+| 等待输入/计划审批恢复率 | 提升 | HX-019/026 |
+| 暂停工具同批副作用次数 | 0 | HX-024 |
 | 技能回滚次数/污染事件 | 下降 | HX-013 |
 | 扩展工具越权次数 | 0 | HX-014/015 |
 | 画布运行断线恢复率 | 提升 | HX-017 |
 
 ## 10. 相关文档
 
-- [experience-cards.md](experience-cards.md)：18 条经验卡片
+- [experience-cards.md](experience-cards.md)：26 条经验卡片
 - [decision-log.md](decision-log.md)：决策、拒绝项、退役记录
+- `docs/research/plan-ir-blocker-decisions.md`：P1-3 B1–B8 定向调研与决策
 - `docs/research/harness-architecture-comparison.md`：Pi / Claude Code / Codex 研究快照
 - `docs/research/shortplay-agent-unique-needs.md`：短剧 Agent 独特需求
 - `openspec/changes/2026-11-29-*`：对应实施变更

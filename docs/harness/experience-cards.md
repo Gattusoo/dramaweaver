@@ -1,6 +1,6 @@
 # Harness 经验卡片
 
-> 版本：v0.1（2026-11-29）
+> 版本：v0.2（2026-12-01）
 > 说明：卡片只增不改号；结论变化写 `decision-log.md`，卡片状态标注“见 D-xxx”。
 
 ## 卡片模板
@@ -261,3 +261,114 @@
 - **落地**：无；纳入设计与代码评审。
 - **验证**：评审中不再重复讨论已被拒绝的方案。
 - **复访触发**：项目进入企业多租户、出现新的强隔离需求、生态规模足够大。
+
+---
+
+## 2026-12-01 定向调研新增（P1-3 阻塞项）
+
+> 来源：`docs/research/plan-ir-blocker-decisions.md`；证据以 E1 源码/仓库、E2 官方文档为主。
+> 这批卡片只沉淀机制，不把开源产品形态直接映射到短剧项目。
+
+## HX-019 单一提问入口与持久化暂停
+
+- **状态**：已决策
+- **决策**：已采纳
+- **证据等级**：E1 / E2
+- **来源**：Claude `AskUserQuestion` + `canUseTool` + `defer`；Codex `request_user_input`（Plan 模式阻塞，`call_id/turn` 绑定）；Gemini `ask_user`；DSH `ask_user`；Pi `questionnaire`；OpenAI `RunState`；LangGraph `interrupt()` + checkpointer
+- **观察**：每个 harness 只有一个模型可见的提问入口；长等待不占进程，靠持久状态恢复。
+- **机制**：问题工具产生一次 tool_use；宿主暂停并持久化；回答作为 tool_result 回到同一 run；`run/tool_use_id` 精确绑定。
+- **对本项目**：保留 `ask_user`，不新增 `request_user_input`；`ENABLE_PLAN_IR` 下升级为 `AssistantInputRequest` + `WAITING_INPUT`，同 run 恢复；无通道 `input_unavailable`；子代理不可提问；`ask_user` 独占 tool_use 批次。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3b）
+- **验证**：跨重启恢复、重复回答幂等、同批拒绝、flag 关闭回归。
+- **复访触发**：需要异步多轮问卷、需要 secret 输入、前端要求“回答作为新消息”。
+
+## HX-020 计划可见性：轮次开始注入，运行中不改 prompt
+
+- **状态**：已决策
+- **决策**：改造采纳
+- **证据等级**：E1 / E2
+- **来源**：Codex `<proposed_plan>` 响应块；Gemini plans 目录 Markdown；DSH 计划留在会话消息/tool 参数；Pi `PlanDoc`/transcript；Claude plan mode 会话
+- **观察**：计划是会话产物，不是运行中可变的 system prompt；进度由工具/状态查询提供。
+- **机制**：system prompt 在轮次开始冻结；计划语义注入；进度走 `get_plan`/`update_plan` 结果，避免 RunSpec 与上下文漂移。
+- **对本项目**：`_planning_bootstrap` 移到 `system_prompt` 之前，保证同轮可见；计划段只放语义，不放易变 status；`submit_plan` 下一轮 execute 自然可见；轮次中不重建 prompt。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3a/b）
+- **验证**：自动规划同轮 system 含计划；运行中 `update_plan` 不改 system；`get_plan` 返回最新进度。
+- **复访触发**：模型频繁忘记查询进度、计划段过长、需要动态重注入计划。
+
+## HX-021 Plan Mode 是协作姿态，不是安全边界
+
+- **状态**：已决策
+- **决策**：已采纳
+- **证据等级**：E1 / E2
+- **来源**：DSH plan-mode note（“mode deliberately enforces NOTHING”）；Pi Plan Mode 只读工具面 + bash allowlist；Claude/Codex 权限模式
+- **观察**：模式只提供引导/工具面；不能替代 sandbox、审批、策略。
+- **机制**：安全由工具面 + manifest + PolicyEngine + 审批承担；模式只决定协作阶段。
+- **对本项目**：本项目没有 sandbox；Plan Mode 只读工具面 + 审批，不能声称隔离；`plan_mode_readonly` 是工具面错误，不是安全边界。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3b）
+- **验证**：plan 模式写入被拒；未知工具 fail-closed；无通道 fail-closed。
+- **复访触发**：引入 sandbox、多租户、强隔离需求。
+
+## HX-022 步骤绑定只用于副作用工具
+
+- **状态**：已决策
+- **决策**：改造采纳
+- **证据等级**：E1 / E2
+- **来源**：Codex 未规定逐调用绑定；Gemini 未描述；DSH `todo_write` 无 ID；Pi `[DONE:n]` 软进度；Claude todo 软跟踪
+- **观察**：行业没有“每次工具调用硬绑定计划步骤”的通行做法；硬绑定是项目特定约束。
+- **机制**：只对付费/不可逆/副作用工具强制 `plan_step_id`；只读研究不绑定；`plan` 模式不绑定。
+- **对本项目**：`execute` 副作用工具必填；只读可选；`plan` 不接受绑定；`plan_step_id` 在 schema/hash/policy/handler/恢复路径统一剥离。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3c）
+- **验证**：缺/未知/依赖/不匹配错误码；只读不绑定不推进；plan 模式拒绝绑定。
+- **复访触发**：模型频繁漏 step、只读步骤也需要归因、引入 workflow 引擎。
+
+## HX-023 计划/进度/revision 三层分离
+
+- **状态**：已决策
+- **决策**：已采纳
+- **证据等级**：E1 / E2
+- **来源**：DSH `todo_write` 全量快照 + 事件溯源；Claude TaskUpdate；Codex `update_plan`；HX-011
+- **观察**：语义计划、执行进度、历史 revision 生命周期不同，不能混在一个 JSON。
+- **机制**：`Plan.ir` 语义权威；`Plan.steps` 进度投影；`Plan.progress` 游标/恢复动作；`PlanRevision.ir/revision_no/plan_hash` + `revision` 步骤快照。
+- **对本项目**：旧计划 `ir=NULL` 降级 advisory；进度不 bump revision；语义变更才 bump 并使旧计划审批失效。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3a/c）
+- **验证**：hash 稳定；进度不产生 revision；旧数据迁移；journal 可重建。
+- **复访触发**：计划 fork/rewind、跨计划比较、需要语义 diff。
+
+## HX-024 暂停工具独占批次
+
+- **状态**：已决策
+- **决策**：已采纳
+- **证据等级**：E1 / E2
+- **来源**：Claude `canUseTool` 在执行前暂停；Codex `request_user_input` 阻塞；DSH `exit_plan_mode` 决策卡；本项目现有 `ask_user` 与同批工具会先执行的风险
+- **观察**：提问/提交计划与副作用工具同批时，可能在等待前执行副作用。
+- **机制**：暂停工具必须独占 assistant 消息的 tool_use 批次；否则拒绝，不执行、不暂停。
+- **对本项目**：`ask_user`/`submit_plan` 独占；错误码 `*_must_be_solo`；恢复只处理该工具。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3b）
+- **验证**：同批拒绝；无副作用执行；恢复正确。
+- **复访触发**：模型批量工具能力增强、需要并行提问。
+
+## HX-025 宿主终止协议，不照搬 control 对象
+
+- **状态**：已决策
+- **决策**：改造采纳
+- **证据等级**：E1 / E2
+- **来源**：Pi `submit_plan` 返回 `control:{terminate:true}`；Codex 显式 developer message；Gemini `exit_plan_mode`；DSH `exit_plan_mode` 决策卡
+- **观察**：终止由宿主状态机决定；工具返回控制对象只在特定宿主协议内有效。
+- **机制**：工具设置上下文信号；runner 识别并返回 outcome；不引入无人消费的协议。
+- **对本项目**：`ctx.plan_submitted` + `waiting_plan_approval`；不照搬 Pi control。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3b）
+- **验证**：submit_plan 暂停/批准/拒绝；不误结束；恢复 tool_result。
+- **复访触发**：引入通用控制协议、多宿主接入。
+
+## HX-026 计划审批拒绝后继续规划
+
+- **状态**：已决策
+- **决策**：已采纳
+- **证据等级**：E1 / E2
+- **来源**：Gemini 拒绝留在 Plan Mode 并回传反馈；DSH 拒绝返回 corrective error 并留在 plan；Claude plan approval
+- **观察**：拒绝不是失败，而是修订信号；直接失败会让用户重开计划。
+- **机制**：拒绝 CAS + 恢复同一 run 的 `plan` 模式 + `plan_rejected` tool_result；过期/取消才回 `off`。
+- **对本项目**：`AssistantPlanApproval` 独立表/状态；拒绝继续规划；通过切 `execute`；过期/取消回 `off` 并 ABANDONED。
+- **落地**：`2026-11-29-backend-harness-plan-ir`（P1-3b）
+- **验证**：拒绝后模型可再 submit；旧审批失效；过期回 off。
+- **复访触发**：审批次数过多、需要“拒绝并停止”、需要多轮计划协商。
