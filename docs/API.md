@@ -1,7 +1,7 @@
 # 短剧 AIGC 生产流水线 — API 文档
 
 > 项目：`shortplaygenerating`（Django 5.2 + DRF + Celery）
-> 本文档基于当前代码库（`shortplay/urls.py`、`views.py`、`auth_views.py`、`gateway_views.py`、`analytics_views.py`、`serializers.py`、`permissions.py`）自动整理。
+> 本文档基于当前代码库（`application/urls.py`、`apps/*/views`、`apps/*/serializers`、`apps/creation/permissions.py`）整理。
 
 ---
 
@@ -1266,6 +1266,6 @@ shared 模式跨进程推送仍需 Redis（无 Redis 时退化为进程内事件
 ## 附：基础设施说明
 
 - **Celery**：broker/result backend 默认 Redis（`REDIS_URL`，默认 `redis://127.0.0.1:6379/0`）。
-- **熔断/限流状态**：存于 Redis，跨 worker 共享；**Redis 不可用时自动降级为进程内内存存储**（`ai_gateway/redis_client.py`），保证本地开发/单测可用。
-- **任务派发**：`shortplay/pipeline/dispatcher.py` 通过 Django signal 事件驱动，逐任务 `send_task` 扇出下游。
+- **熔断/限流状态**：存于 Redis，跨 worker 共享；**Redis 不可用时自动降级为进程内内存存储**（`apps/ai_gateway/redis_client.py`），保证本地开发/单测可用。
+- **任务派发**：`apps/creation/pipeline/dispatcher.py` 通过 Django signal 事件驱动，逐任务 `send_task` 扇出下游。
 - **视频合成**：`ffmpeg`（Ken Burns zoompan + BGM + 1080×1920 竖屏），路径见 `settings.FFMPEG_BIN`。

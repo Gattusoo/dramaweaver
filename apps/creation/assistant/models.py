@@ -1,6 +1,7 @@
 """创作助手数据模型（openspec change: backend-play-assistant，D1）。
 
-定义在 shortplay 应用内（由 shortplay/models.py 末尾导入），迁移仍属 shortplay。
+定义在 ``apps/creation/assistant/models.py``，由 ``apps/creation/models/__init__.py``
+末尾导入；迁移归属 ``creation`` 应用。
 """
 from django.conf import settings
 from django.db import models

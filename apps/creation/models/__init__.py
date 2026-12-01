@@ -26,7 +26,7 @@ from .novel import (
     STORY_ASSET_SCHEMAS, StoryAsset, StoryAssetType,
 )
 
-# 助手模型：保持原 shortplay/models.py 末尾的导入方式
+# 助手模型：由 models 包末尾导入，避免与主模型循环依赖
 from apps.creation.assistant.models import (  # noqa: E402,F401
     AgentCommunication, AgentRole, AssistantChangeSet, AssistantMemory, AssistantMessage,
     AssistantProposal, AssistantRun, AssistantRunEvent, AssistantRunSnapshot, AssistantSession,
