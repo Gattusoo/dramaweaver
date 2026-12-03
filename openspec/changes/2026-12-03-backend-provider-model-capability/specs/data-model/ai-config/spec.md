@@ -1,0 +1,102 @@
+## MODIFIED Requirements
+
+### Requirement: AIModel 模型实体
+
+系统 SHALL 支持 AIModel 实体，关联 AIProvider，包含 model_name（供应商侧模型标识）、display_name（用户可见名称）、model_type（LLM / TTS / IMAGE / VIDEO）、adapter_type（可选的模型级适配器覆盖，空表示继承 provider）、capabilities（JSON：max_tokens / supported_voices / image_sizes / supports_reference / supports_tools / supports_vision 等）、cost_config（JSON：input_per_1k / output_per_1k / cost_per_image / cost_per_second）、is_active。一个 AIProvider 可关联多个 AIModel，且这些模型 SHALL 允许具有不同的 `model_type`；`AIProvider.provider_type` 仅作为默认值/历史提示，SHALL NOT 限制其下模型的类型。
+
+同一 provider 下 `model_name` SHALL 唯一；系统 SHALL 同时提供应用层校验与数据库唯一约束。
+
+#### Scenario: 创建 LLM 模型
+
+- **WHEN** 为 DeepSeek provider 创建 AIModel model_name="deepseek-v3"、model_type=LLM、capabilities={"max_tokens": 64000}、cost_config={"input_per_1k": 0.001, "output_per_1k": 0.002}
+- **THEN** AIModel 记录创建成功，关联到 DeepSeek 的 AIProvider
+
+#### Scenario: 图像模型能力标记
+
+- **WHEN** 创建 SD-XL 模型，capabilities 中 supports_reference=true
+- **THEN** 系统标记该模型支持 IP-Adapter 参考图输入，可供 consistency_mode=REFERENCE_IMAGE 的 Play 使用
+
+#### Scenario: 同一 Provider 承载多模态模型
+
+- **WHEN** 一个聚合 provider 下同时创建 `model_type=LLM` 与 `model_type=IMAGE` 的模型
+- **THEN** 两条模型均保存成功；路由按各自 `model_type` 选择，provider_type 不限制模型类型
+
+#### Scenario: 模型级 adapter 覆盖
+
+- **WHEN** provider.adapter_type="custom_openai"，某 IMAGE 模型 adapter_type="custom_openai_image"
+- **THEN** 该模型的调用使用模型级 adapter；其他模型继续继承 provider 默认
+
+#### Scenario: 重复模型名被拒
+
+- **WHEN** 同一 provider 下创建第二个同名 model_name
+- **THEN** 应用层返回 400；数据库唯一约束拒绝写入
+
+### Requirement: AgentConfig 智能体配方
+
+系统 SHALL 支持 AgentConfig 实体作为生产配方的完整定义，包含 name（配方名）、description（描述）、主模型 FK（llm_model / tts_model / image_model / video_model，均关联 AIModel）、降级链 JSON 字段（llm_failover / tts_failover / image_failover / video_failover，值为 AIModel ID 数组）、降级参数（retry_count / retry_backoff / fallback_on_limit）、默认行为参数（default_audit_mode / default_redo_granularity / consistency_mode）、prompt_templates（JSON：各步骤的 system prompt 模板）、style_params（JSON：画风/比例/BGM库/字幕样式/转场风格）、is_template（是否系统预置模板）、created_by（创建者 FK）。
+
+写入（创建/更新/克隆）时，所有模型引用 SHALL 通过 `is_model_usable_for_user(request.user, model)` 校验：platform 模型对任意已认证用户可用；custom 模型仅当其供应商 `created_by` 为当前用户、且当前用户对该供应商有启用凭证、且模型与供应商均启用时可用。校验 SHALL 覆盖 `llm/tts/image/video/assistant_model_id`、四个 `*_failover`、`assistant_failover` 与 `assistant_models` 三档。不可用时 SHALL 返回 400 字段级错误并带原因（含模型/供应商名），SHALL NOT 保存配置或创建克隆。
+
+在上述可用性校验之外，写入时 SHALL 校验模型能力类型：`llm_model` / `assistant_model` SHALL 为 `model_type=LLM`；`image_model` SHALL 为 `IMAGE`；`tts_model` SHALL 为 `TTS`；`video_model` SHALL 为 `VIDEO`；`llm_failover` / `assistant_failover` 每项 SHALL 为 LLM，其余 failover 每项 SHALL 与对应类型一致。类型不匹配 SHALL 返回 400 字段级错误，SHALL NOT 保存。PATCH SHALL 只校验本次提交的字段；历史错误数据 SHALL 不阻塞无关字段更新，但运行期 SHALL 跳过错误类型候选。
+
+#### Scenario: 创建霸总短剧配方
+
+- **WHEN** 用户创建 AgentConfig name="霸总短剧生产配方 v1"，llm_model 指向 deepseek-v3，image_model 指向 SD-XL，default_audit_mode=KEY_CHECKPOINTS，consistency_mode=REFERENCE_IMAGE
+- **THEN** AgentConfig 记录创建成功，llm_failover 等降级链字段初始为 null（将使用全局 priority 降级）
+
+#### Scenario: 配方级自定义降级链
+
+- **WHEN** 用户为 AgentConfig 设置 llm_failover=[2, 3]（AIModel ID 为 GPT-4o 和 Qwen-Max）
+- **THEN** 该配方的 LLM 降级链为 deepseek-v3(主) → GPT-4o → Qwen-Max，覆盖全局 priority 顺序
+
+#### Scenario: 引用他人私有模型被拒
+
+- **WHEN** 用户 A 创建/更新配方，llm_model_id 或任一 failover 指向用户 B 的 custom 供应商模型
+- **THEN** 返回 400，`data.errors.<field>` 指明该模型属于其他用户的私有供应商
+- **AND** 配方不落库/不更新
+
+#### Scenario: 引用本人无凭证的自定义模型被拒
+
+- **WHEN** 用户 A 引用自己 custom 供应商的模型，但未配置启用凭证（或凭证被停用）
+- **THEN** 返回 400，字段错误提示缺少凭证
+- **AND** platform 模型不受影响
+
+#### Scenario: 引用本人有凭证的自定义模型成功
+
+- **WHEN** 用户 A 引用自己 custom 供应商的模型，且存在启用凭证
+- **THEN** 创建/更新成功；运行期 `annotate_chain_with_source` 将其标注为 source=credential
+
+#### Scenario: 克隆含不可用模型的配方被拒
+
+- **WHEN** 用户克隆一个模板/他人配方，其中任一模型引用对当前用户不可用
+- **THEN** 返回 400，不创建副本
+
+#### Scenario: 模型类型不匹配被拒
+
+- **WHEN** 用户提交 `llm_model_id` 指向一个 `model_type=IMAGE` 的模型，或 `llm_failover` 含 IMAGE 模型
+- **THEN** 返回 400，错误挂到对应字段并说明期望类型为 LLM
+- **AND** 配方不落库
+
+#### Scenario: PATCH 不校验未提交字段
+
+- **WHEN** 配方历史数据中 `image_model` 类型错误，用户只 PATCH `description`
+- **THEN** 更新成功；已有的错误 image_model 不在本次校验范围，运行期仍会被能力路由跳过
+
+### Requirement: A+B 混合降级链解析
+
+系统 SHALL 在解析降级链时先检查 AgentConfig 的配方级 failover 字段（方案 A），当该字段为 null 或空数组时 fallback 到全局 AIProvider.priority 排序（方案 B）。配方级降级链优先级高于全局 priority。降级链解析时 SHALL 跳过已尝试的 provider 和当前处于熔断状态（OPEN）的 provider。方案 B SHALL 只选择 `model_type` 与请求能力一致的 active 模型；provider 下没有匹配模型时 SHALL 跳过该 provider，SHALL NOT 回退任意 active 模型。方案 A 中类型不匹配的模型 SHALL 在运行期跳过并记录 `model_capability_rejected`。
+
+#### Scenario: 配方级降级链生效
+
+- **WHEN** AgentConfig.llm_failover=[GPT-4o, Qwen-Max] 且主模型 deepseek-v3 调用失败
+- **THEN** 系统按 llm_failover 顺序尝试 GPT-4o，再尝试 Qwen-Max，不使用全局 priority
+
+#### Scenario: 空降级链 fallback 全局
+
+- **WHEN** AgentConfig.llm_failover=null 且主模型调用失败
+- **THEN** 系统查询同 provider_type=LLM 的所有 active AIProvider 按 priority 排序，跳过已尝试的和熔断中的，选择下一个可用 provider
+
+#### Scenario: 全局 fallback 不选错类型模型
+
+- **WHEN** 全局 fallback 遍历到一个只有 IMAGE 模型的 provider
+- **THEN** 跳过该 provider，不把 IMAGE 模型当作 LLM 候选；继续寻找同能力的模型
