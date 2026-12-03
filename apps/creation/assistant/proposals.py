@@ -76,11 +76,15 @@ def scene_ids(episode):
 
 
 def estimate_tasks(action, target):
-    """生成请求的预计任务数：每个镜头图片 1 + 有对白时配音 1；预览 1。"""
+    """生成请求的预计任务数：每个镜头图片 1 + 有对白且 TTS 启用时配音 1；预览 1。"""
     if action == "preview_episode":
         return 1
     shots = [target] if action == "redo_shot" else list(Shot.objects.filter(scene=target))
-    return sum(1 + (1 if s.dialogue else 0) for s in shots)
+    if not shots:
+        return 0
+    from ..pipeline.dispatcher import tts_enabled
+    voicing = tts_enabled(shots[0].scene.episode.play)
+    return sum(1 + (1 if voicing and s.dialogue else 0) for s in shots)
 
 
 class ProposalError(Exception):
@@ -551,7 +555,7 @@ def preview_busy(episode):
 def _dispatch_generation(proposal):
     """生成请求：派发任务并把任务 id 写入提案 result。配音只为有对白的镜头派发，与预计任务数一致。"""
     from ..models import TaskType
-    from ..pipeline.dispatcher import dispatch_task
+    from ..pipeline.dispatcher import dispatch_task, tts_enabled
     action, target_id = proposal.payload["action"], proposal.payload["target_id"]
     play = proposal.play
     records = []
@@ -568,7 +572,7 @@ def _dispatch_generation(proposal):
                 asset.mark_superseded_recursive()
             kw = dict(play=play, episode=shot.scene.episode, scene=shot.scene, shot=shot, defer_send=True)
             records.append(dispatch_task(TaskType.IMAGE_GEN, **kw))
-            if shot.dialogue:
+            if shot.dialogue and tts_enabled(play):
                 records.append(dispatch_task(TaskType.TTS_GEN, **kw))
     proposal.result = {"task_record_ids": [r.pk for r in records]}
 

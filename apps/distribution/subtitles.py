@@ -13,7 +13,13 @@ _NUMBERED_LINE = re.compile(r"^(\d+)[.、:：)）]\s*(.*)$")
 
 
 def build_auto_subtitles(episode):
-    """从 Episode 的所有 Shot 的 AUDIO Asset 生成时间轴字幕条目。"""
+    """从 Episode 的所有 Shot 的 AUDIO Asset 生成时间轴字幕条目。
+
+    TTS 可选：`gen_params.tts_enabled=false` 时不消费历史 AUDIO，
+    时长按对白长度估算；合成时会按实际音频重新对齐。
+    """
+    from apps.creation.pipeline.dispatcher import tts_enabled
+    use_audio = tts_enabled(episode.play)
     shots = Shot.objects.filter(scene__episode=episode).order_by(
         "scene__scene_number", "shot_number"
     )
@@ -24,10 +30,12 @@ def build_auto_subtitles(episode):
             # 无对白镜头不出字幕，但仍占用画面时长，游标需前移（与 compose 片段时长一致）
             cursor += float(shot.duration_estimate or 3)
             continue
-        audio = Asset.objects.filter(
-            play=episode.play, shot=shot, asset_type=AssetType.AUDIO,
-            status=AssetStatus.READY,
-        ).order_by("-version").first()
+        audio = None
+        if use_audio:
+            audio = Asset.objects.filter(
+                play=episode.play, shot=shot, asset_type=AssetType.AUDIO,
+                status=AssetStatus.READY,
+            ).order_by("-version").first()
         duration = 0.0
         if audio:
             duration = float((audio.metadata or {}).get("duration_seconds", 0) or 0)

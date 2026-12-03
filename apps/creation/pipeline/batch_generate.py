@@ -63,7 +63,7 @@ def batch_generate(play, scope, target_id, asset_types=None):
     逐镜头逐类型走既有守卫（dispatcher._material_pending /
     dispatch_task 内的计费闸与冻结剧拒绝），本层只聚合呈现不新增守卫语义。
     """
-    from .dispatcher import _material_pending, dispatch_task
+    from .dispatcher import _material_pending, dispatch_task, tts_enabled
 
     shots = _collect_shots(play, scope, target_id)
     types = _normalize_asset_types(asset_types)
@@ -80,6 +80,9 @@ def batch_generate(play, scope, target_id, asset_types=None):
             ).exists()
             if has_ready:
                 reused.append({**entry, "reason": "already_ready"})
+                continue
+            if asset_type == AssetType.AUDIO and not tts_enabled(play):
+                skipped.append({**entry, "reason": "tts_disabled"})
                 continue
             if asset_type == AssetType.AUDIO and not (shot.dialogue or "").strip():
                 skipped.append({**entry, "reason": "no_dialogue"})

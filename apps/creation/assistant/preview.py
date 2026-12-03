@@ -249,10 +249,12 @@ def _estimate_pending_generation(proposal) -> dict:
                        [{"asset_type": "IMAGE", "count": max(1, len(shots) or 1),
                          "unit_cost": str(image_unit), "subtotal": str(total)}])
 
-    # redo_shot / redo_scene：图片按镜头数 + TTS 按对白语音秒数
+    # redo_shot / redo_scene：图片按镜头数 + TTS 按对白语音秒数（TTS 关闭时不计）
     image_unit = _unit_cost(proposal.play, ProviderType.IMAGE)
     tts_unit = _unit_cost(proposal.play, ProviderType.TTS)
-    dialogue_shots = [s for s in shots if (s.dialogue or "").strip()]
+    from ..pipeline.dispatcher import tts_enabled
+    dialogue_shots = ([s for s in shots if (s.dialogue or "").strip()]
+                      if tts_enabled(proposal.play) else [])
     speech_seconds = sum(max(0.5, len(_strip_punct(s.dialogue)) / 4.0)
                          for s in dialogue_shots)
     breakdown = [{"asset_type": "IMAGE", "count": len(shots),
@@ -281,11 +283,15 @@ def cost_estimate(proposal: AssistantProposal) -> dict:
         {"assets": {"IMAGE": 3, "AUDIO": 2}, "estimated_cost": "0.19",
          "breakdown": [...], "requires_confirm": bool}
     """
-    from ..models import Asset
+    from ..models import Asset, AssetType
     ids = proposal.impacted_asset_ids or []
     if not ids:
         return _estimate_pending_generation(proposal)
     assets = list(Asset.objects.filter(pk__in=ids).select_related("shot"))
+    from ..pipeline.dispatcher import tts_enabled
+    if not tts_enabled(proposal.play):
+        # TTS 关闭时应用提案不会派发配音，不计 AUDIO 重生成费用
+        assets = [a for a in assets if a.asset_type != AssetType.AUDIO]
     counts = {}
     for a in assets:
         counts[a.asset_type] = counts.get(a.asset_type, 0) + 1

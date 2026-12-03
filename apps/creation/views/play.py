@@ -16,7 +16,7 @@ from apps.core.system.models import CustomUser
 from apps.core.system.permissions import IsAdminOnly
 
 from ..models import (
-    Asset, AssetStatus, AssetType, Character, Episode, EpisodeStatus, Play,
+    Asset, AssetStatus, AssetType, AuditMode, Character, Episode, EpisodeStatus, Play,
     PlayStatus, Scene, Shot, TaskRecord, TaskType, VoiceProfile,
     AuditLog, InvitationStatus, MemberRole, MemberStatus, PlayInvitation, PlayMember,
 )
@@ -28,6 +28,7 @@ from ..serializers import (
     ShotSerializer, VoiceProfileSerializer,
 )
 from .base import PlayScopedViewSet
+from .creator_flow import CreatorFlowMixin
 
 _ACTIVE_TASK_STATUSES = ("PENDING", "RUNNING", "RETRYING")
 
@@ -50,7 +51,7 @@ def _audit(request, action, *, play=None, target_type="", target_id="", **detail
     )
 
 
-class PlayViewSet(viewsets.ModelViewSet):
+class PlayViewSet(CreatorFlowMixin, viewsets.ModelViewSet):
     serializer_class = PlaySerializer
     permission_classes = [IsPlayAuthorizedOrAdmin]
     manage_actions = ("update", "partial_update", "destroy", "invite", "members",
@@ -71,7 +72,19 @@ class PlayViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated()]
         return super().get_permissions()
 
+    @transaction.atomic
     def perform_create(self, serializer):
+        creator_flow = bool(serializer.validated_data.pop("creator_flow", False))
+        data = serializer.validated_data
+        if creator_flow:
+            # 创作者 MVP：默认单集 + 无审核 + 关闭自动推进；显式值尊重
+            if "total_episodes" not in self.request.data:
+                data["total_episodes"] = 1
+            if "audit_mode" not in self.request.data:
+                data["audit_mode"] = AuditMode.NONE
+            gen_params = dict(data.get("gen_params") or {})
+            gen_params.setdefault("auto_advance", False)
+            data["gen_params"] = gen_params
         play = serializer.save(created_by=self.request.user)
         # 创建者即属主：同事务建 owner 成员行（spec: data-model/play-structure）
         PlayMember.objects.get_or_create(
@@ -79,6 +92,9 @@ class PlayViewSet(viewsets.ModelViewSet):
             defaults={"role": MemberRole.OWNER, "status": MemberStatus.ACTIVE,
                       "accepted_at": timezone.now()},
         )
+        if creator_flow:
+            # 同事务建首集：flow GET 不依赖前端 ensureEpisodes
+            Episode.objects.get_or_create(play=play, episode_number=1)
 
     @staticmethod
     def _parse_user_ids(request):
@@ -906,3 +922,9 @@ class VoiceProfileViewSet(viewsets.ModelViewSet):
     serializer_class = VoiceProfileSerializer
     queryset = VoiceProfile.objects.all()
     permission_classes = [IsAdminOnly]
+
+    def get_permissions(self):
+        # 声线目录对已认证创作者只读开放（cast 选声线）；写仍限平台管理员
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated()]
+        return [IsAdminOnly()]

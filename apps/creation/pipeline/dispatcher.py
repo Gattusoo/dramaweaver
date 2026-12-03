@@ -288,22 +288,60 @@ def dispatch_outline(play):
     return dispatch_task(TaskType.OUTLINE, play=play)
 
 
-def dispatch_episode_script(episode):
+def auto_advance_enabled(play):
+    """Play 是否自动推进下游：字段缺失视为历史 true；显式 false 关闭。"""
+    params = play.gen_params if isinstance(play.gen_params, dict) else {}
+    value = params.get("auto_advance", True)
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return True
+    return str(value).strip().lower() not in ("false", "0", "no", "off")
+
+
+def tts_enabled(play):
+    """Play 是否启用 TTS：字段缺失视为 true；显式 false 关闭。
+
+    关闭时不派发 TTS、字幕按对白长度估算、合成输出静音视频；
+    开启时也只给有可用声线的对白镜头派发（creator flow）。
+    """
+    params = play.gen_params if isinstance(play.gen_params, dict) else {}
+    value = params.get("tts_enabled", True)
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return True
+    return str(value).strip().lower() not in ("false", "0", "no", "off")
+
+
+def dispatch_episode_script(episode, *, confirm_remove=False, force=False):
     state_machine.advance_episode_to(episode, EpisodeStatus.SCRIPTING)
     return dispatch_task(
         TaskType.EPISODE_SCRIPT, play=episode.play, episode=episode,
-        input_summary={"episode_number": episode.episode_number},
+        input_summary={
+            "episode_number": episode.episode_number,
+            "confirm_remove": bool(confirm_remove),
+            "force": bool(force),
+        },
     )
 
 
-def dispatch_character_ref(play):
+def dispatch_character_ref(play, *, force=False, defer_send=False, character_ids=None):
     records = []
-    for character in play.characters.all():
+    # 只对“有外貌 prompt 且尚无 READY 定妆图”的角色派发；
+    # 空 prompt 角色先由用户补齐，不浪费付费图像调用。
+    characters = play.characters.exclude(appearance_prompt="").exclude(
+        appearance_prompt__isnull=True)
+    if character_ids is not None:
+        # creator flow 的定向重试：只处理新角色/字段变化/上次失败的角色，
+        # 避免 force 时把所有已 READY 的定妆图全部重刷。
+        characters = characters.filter(pk__in=character_ids)
+    for character in characters:
         has_ready = Asset.objects.filter(
             play=play, character=character, asset_type=AssetType.CHARACTER_REF,
             status=AssetStatus.READY,
         ).exists()
-        if has_ready:
+        if has_ready and not force:
             continue
         # 多集并行就绪时同一角色会被重复派发；按 input_summary.character 去重在跑任务
         pending = TaskRecord.objects.filter(
@@ -315,16 +353,81 @@ def dispatch_character_ref(play):
             continue
         records.append(
             dispatch_task(TaskType.CHARACTER_REF, play=play, asset=None,
-                          input_summary={"character": character.pk})
+                          input_summary={"character": character.pk,
+                                         "force": bool(force)},
+                          defer_send=defer_send)
         )
     return records
 
 
-def dispatch_storyboard(scene):
+def dispatch_storyboard(scene, *, force=False):
     return dispatch_task(
         TaskType.STORYBOARD, play=scene.episode.play, episode=scene.episode,
-        scene=scene, input_summary={"scene_number": scene.scene_number},
+        scene=scene,
+        input_summary={"scene_number": scene.scene_number, "force": bool(force)},
     )
+
+
+def dispatch_subtitle_gen(episode, *, force=False, retry_of=None):
+    """同一集只派一个字幕生成任务（并发素材齐备时不重复创建）。
+
+    与 dispatch_video_compose_once 一致用行锁防并发重复（最后一张图与最后一段
+    配音同时就绪时不会创建两个字幕任务）。defer_send 下 on_commit 前 celery_task_id
+    为空属正常进行中状态，不据此排除。
+    """
+    from django.db import transaction
+    from ..models import Episode
+    with transaction.atomic():
+        Episode.objects.select_for_update().get(pk=episode.pk)
+        if TaskRecord.objects.filter(
+            episode=episode, task_type=TaskType.SUBTITLE_GEN,
+            status__in=(TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING),
+        ).exists():
+            return None
+        summary = {"force": bool(force)}
+        if retry_of:
+            summary["retry_of"] = retry_of
+        return dispatch_task(TaskType.SUBTITLE_GEN, play=episode.play, episode=episode,
+                             input_summary=summary, defer_send=True)
+
+
+def maybe_dispatch_video_compose(episode, *, force=False):
+    """素材齐备后的合成编排：无字幕轨则先派字幕生成，字幕完成后回调本函数继续。
+
+    确保视频合成时 zh-CN 字幕轨已就绪（否则合成会不带字幕）。
+    返回派发的 TaskRecord 或 None。
+    """
+    play = episode.play
+    if not _episode_materials_ready(episode):
+        return None
+    if not _episode_has_subtitle(episode):
+        return dispatch_subtitle_gen(episode, force=force)
+    if TaskRecord.objects.filter(
+        episode=episode, task_type=TaskType.VIDEO_COMPOSE,
+        status__in=(TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING),
+    ).exists():
+        return None
+    state_machine.advance_play_to(play, PlayStatus.COMPOSING)
+    return dispatch_video_compose_once(episode, force=force)
+
+
+def dispatch_video_compose_once(episode, *, force=False, retry_of=None):
+    """同一集同时只派一个合成任务：最后一张图和最后一段配音同时就绪时不会合成两次。"""
+    from django.db import transaction
+    from ..models import Episode
+    with transaction.atomic():
+        Episode.objects.select_for_update().get(pk=episode.pk)
+        if TaskRecord.objects.filter(
+            episode=episode, task_type=TaskType.VIDEO_COMPOSE,
+            status__in=(TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING),
+        ).exists():
+            return None
+        state_machine.advance_episode_to(episode, EpisodeStatus.COMPOSING)
+        summary = {"force": bool(force)}
+        if retry_of:
+            summary["retry_of"] = retry_of
+        return dispatch_task(TaskType.VIDEO_COMPOSE, play=episode.play, episode=episode,
+                             input_summary=summary, defer_send=True)
 
 
 _ACTIVE_TASK_STATUSES = (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING)
@@ -339,23 +442,32 @@ def _material_pending(play, shot, asset_type):
     ).exists()
 
 
-def dispatch_image_and_tts(shot):
+def dispatch_image_and_tts(shot, *, force=False, asset_types=None):
     records = []
     play = shot.scene.episode.play
     episode = shot.scene.episode
-    for asset_type, task_type in ((AssetType.IMAGE, TaskType.IMAGE_GEN),
-                                  (AssetType.AUDIO, TaskType.TTS_GEN)):
-        has_ready = Asset.objects.filter(
-            play=play, shot=shot, asset_type=asset_type, status=AssetStatus.READY,
-        ).exists()
-        if has_ready:
-            # 已有 READY 资产：但若正有进行中的任务（重做已作废旧资产后又派发过一次），
-            # 不再重复派；无进行中任务时直接跳过。
-            continue
+    pairs = [(AssetType.IMAGE, TaskType.IMAGE_GEN),
+             (AssetType.AUDIO, TaskType.TTS_GEN)]
+    if not tts_enabled(play):
+        pairs = [(a, t) for a, t in pairs if a != AssetType.AUDIO]
+    if asset_types:
+        wanted = {str(t) for t in asset_types}
+        pairs = [(a, t) for a, t in pairs if str(a) in wanted]
+    for asset_type, task_type in pairs:
+        if not force:
+            has_ready = Asset.objects.filter(
+                play=play, shot=shot, asset_type=asset_type, status=AssetStatus.READY,
+            ).exists()
+            if has_ready:
+                # 已有 READY 资产：但若正有进行中的任务（重做已作废旧资产后又派发过一次），
+                # 不再重复派；无进行中任务时直接跳过。
+                continue
         if _material_pending(play, shot, asset_type):
             continue
-        records.append(dispatch_task(task_type, play=play, episode=episode,
-                                     scene=shot.scene, shot=shot))
+        records.append(dispatch_task(
+            task_type, play=play, episode=episode, scene=shot.scene, shot=shot,
+            input_summary={"force": True} if force else None,
+        ))
     return records
 
 
@@ -390,8 +502,15 @@ def dispatch_image_preview(shot):
 # ─── 事件处理 ──────────────────────────────────────────────────────────────
 
 def handle_asset_ready(asset):
-    """Asset 变为 READY 后派发下游。"""
+    """Asset 变为 READY：先推进状态；只有 auto_advance 时才派发下游。
+
+    creator flow（auto_advance=false）下事件只投影状态，不派发、不进入审核暂停；
+    显式 `flow/{step}/run/` 才派发任务。历史项目缺省 auto_advance=true 保持原链。
+    """
     play = asset.play
+    if not auto_advance_enabled(play):
+        advance_state_only(asset)
+        return
     if asset.asset_type == AssetType.OUTLINE:
         _after_outline_ready(play)
     elif asset.asset_type == AssetType.EPISODE_SCRIPT and asset.episode:
@@ -400,6 +519,27 @@ def handle_asset_ready(asset):
         _after_storyboard_ready(asset.shot)
     elif asset.asset_type in (AssetType.IMAGE, AssetType.AUDIO) and asset.episode:
         _after_material_ready(play, asset.episode)
+    elif asset.asset_type == AssetType.VIDEO and asset.episode:
+        _after_video_ready(asset.episode)
+
+
+def advance_state_only(asset):
+    """auto_advance=false 的状态投影：只推进 Play/Episode 状态，不派发、不暂停。"""
+    play = asset.play
+    if asset.asset_type == AssetType.OUTLINE:
+        # 直接条件更新，避免 save() 触发 _play_post_save 再派一次 OUTLINE
+        from django.utils import timezone
+        Play.objects.filter(pk=play.pk, status=PlayStatus.DRAFT).update(
+            status=PlayStatus.OUTLINING, updated_at=timezone.now())
+        play.refresh_from_db(fields=["status"])
+        state_machine.advance_play_to(play, PlayStatus.SCRIPTING)
+    elif asset.asset_type == AssetType.EPISODE_SCRIPT and asset.episode:
+        state_machine.advance_episode_to(asset.episode, EpisodeStatus.STORYBOARDING)
+        state_machine.advance_play_to(play, PlayStatus.STORYBOARDING)
+    elif asset.asset_type in (AssetType.IMAGE, AssetType.AUDIO) and asset.episode:
+        if _episode_materials_ready(asset.episode):
+            state_machine.advance_episode_to(asset.episode, EpisodeStatus.ASSET_GEN)
+            state_machine.advance_play_to(play, PlayStatus.ASSET_GEN)
     elif asset.asset_type == AssetType.VIDEO and asset.episode:
         _after_video_ready(asset.episode)
 
@@ -458,62 +598,6 @@ def _episode_has_subtitle(episode):
     ).exists()
 
 
-def dispatch_subtitle_gen(episode):
-    """同一集只派一个字幕生成任务（并发素材齐备时不重复创建）。
-
-    与 dispatch_video_compose_once 一致用行锁防并发重复（最后一张图与最后一段
-    配音同时就绪时不会创建两个字幕任务）。defer_send 下 on_commit 前 celery_task_id
-    为空属正常进行中状态，不据此排除。
-    """
-    from django.db import transaction
-    from ..models import Episode
-    with transaction.atomic():
-        Episode.objects.select_for_update().get(pk=episode.pk)
-        if TaskRecord.objects.filter(
-            episode=episode, task_type=TaskType.SUBTITLE_GEN,
-            status__in=(TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING),
-        ).exists():
-            return None
-        return dispatch_task(TaskType.SUBTITLE_GEN, play=episode.play, episode=episode,
-                             defer_send=True)
-
-
-def maybe_dispatch_video_compose(episode):
-    """素材齐备后的合成编排：无字幕轨则先派字幕生成，字幕完成后回调本函数继续。
-
-    确保视频合成时 zh-CN 字幕轨已就绪（否则合成会不带字幕）。
-    返回派发的 TaskRecord 或 None。
-    """
-    play = episode.play
-    if not _episode_materials_ready(episode):
-        return None
-    if not _episode_has_subtitle(episode):
-        return dispatch_subtitle_gen(episode)
-    if TaskRecord.objects.filter(
-        episode=episode, task_type=TaskType.VIDEO_COMPOSE,
-        status__in=(TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING),
-    ).exists():
-        return None
-    state_machine.advance_play_to(play, PlayStatus.COMPOSING)
-    return dispatch_video_compose_once(episode)
-
-
-def dispatch_video_compose_once(episode):
-    """同一集同时只派一个合成任务：最后一张图和最后一段配音同时就绪时不会合成两次。"""
-    from django.db import transaction
-    from ..models import Episode
-    with transaction.atomic():
-        Episode.objects.select_for_update().get(pk=episode.pk)
-        if TaskRecord.objects.filter(
-            episode=episode, task_type=TaskType.VIDEO_COMPOSE,
-            status__in=(TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING),
-        ).exists():
-            return None
-        state_machine.advance_episode_to(episode, EpisodeStatus.COMPOSING)
-        return dispatch_task(TaskType.VIDEO_COMPOSE, play=episode.play, episode=episode,
-                             defer_send=True)
-
-
 def _after_video_ready(episode):
     play = episode.play
     state_machine.advance_episode_to(episode, EpisodeStatus.COMPLETED)
@@ -527,7 +611,8 @@ def _after_video_ready(episode):
     # 合成期间发生的 redo：成片用的素材已不是当前版本。此时素材侧事件早已发生在
     # RUNNING 合成期间被 maybe_dispatch_video_compose 挡掉，此后不会再有任何触发，
     # 旧成片会被当作最终成片发布。这里检查一次，必要时补派合成。
-    if video_asset is not None and _composed_from_stale_materials(video_asset):
+    if (auto_advance_enabled(play) and video_asset is not None
+            and _composed_from_stale_materials(video_asset)):
         logger.warning("Episode#%s 成片素材已完成更新，补派合成", episode.pk)
         maybe_dispatch_video_compose(episode)
 
@@ -562,13 +647,14 @@ def _episode_materials_ready(episode):
     # 整集被标记完成。分镜重做时旧镜头的素材会被失效（generate_storyboard），同样不会误判就绪。
     if episode.scenes.filter(shots__isnull=True).exists():
         return False
+    require_voice = tts_enabled(episode.play)
     for shot in shots:
         if not Asset.objects.filter(
             play=episode.play, shot=shot, asset_type=AssetType.IMAGE, status=AssetStatus.READY,
         ).exists():
             return False
-        # 无对白镜头 generate_tts 会跳过、不产出 AUDIO，只要求有对白的镜头具备配音
-        if shot.dialogue and not Asset.objects.filter(
+        # 无对白镜头 generate_tts 会跳过、不产出 AUDIO；TTS 关闭时也不要求配音。
+        if require_voice and shot.dialogue and not Asset.objects.filter(
             play=episode.play, shot=shot, asset_type=AssetType.AUDIO, status=AssetStatus.READY,
         ).exists():
             return False

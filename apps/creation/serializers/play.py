@@ -153,6 +153,8 @@ class PlaySerializer(serializers.ModelSerializer):
         queryset=AgentConfig.objects.all(), source="agent_config", write_only=True,
         required=False, allow_null=True,
     )
+    # 创作者 MVP 入口标志：仅创建时消费，不落模型字段（默认 false，旧客户端无感）
+    creator_flow = serializers.BooleanField(write_only=True, required=False)
     episodes = EpisodeSerializer(many=True, read_only=True)
     characters = CharacterSerializer(many=True, read_only=True)
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
@@ -168,11 +170,25 @@ class PlaySerializer(serializers.ModelSerializer):
         fields = [
             "id", "title", "synopsis", "genre", "total_episodes", "status",
             "audit_mode", "redo_granularity", "consistency_mode", "gen_params",
-            "agent_config", "agent_config_id", "created_by", "members",
+            "agent_config", "agent_config_id", "creator_flow", "created_by", "members",
             "thumbnail_url",
             "episodes", "characters", "created_at", "updated_at",
         ]
         read_only_fields = ["status", "created_at", "updated_at"]
+
+    def create(self, validated_data):
+        # creator_flow 是创建入口的写入标志，不属于模型字段；视图 perform_create
+        # 已消费默认值，这里只负责从 validated_data 中移除，避免传给模型。
+        validated_data.pop("creator_flow", None)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        # creator_flow 只在建剧时生效；PATCH/PUT 携带时必须明确拒绝，而不是
+        # 把未知字段传给模型导致 500。
+        if "creator_flow" in validated_data:
+            raise serializers.ValidationError(
+                {"creator_flow": "creator_flow 仅可在创建短剧时使用"})
+        return super().update(instance, validated_data)
 
     def get_fields(self):
         from django.db.models import Q

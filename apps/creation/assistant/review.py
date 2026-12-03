@@ -31,6 +31,8 @@ def _duration_range(style):
 
 def review_episode(episode, style=None):
     play = episode.play
+    from ..pipeline.dispatcher import tts_enabled
+    voice_required = tts_enabled(play)
     characters = list(play.characters.all())
     names = {c.name for c in characters}
     issues, total, shot_count, speaking = [], 0.0, 0, set()
@@ -68,7 +70,7 @@ def review_episode(episode, style=None):
             if shot.duration_estimate and shot.duration_estimate < need:
                 issues.append(_issue("duration_too_short", "warning",
                                      f"预估 {shot.duration_estimate} 秒，对白约需 {need:.1f} 秒", scene, shot))
-            if AssetType.AUDIO not in have:
+            if voice_required and AssetType.AUDIO not in have:
                 issues.append(_issue("missing_audio", "warning", "镜头有对白但没有就绪的配音", scene, shot))
 
     refs = set(play.assets.filter(asset_type=AssetType.CHARACTER_REF, status=AssetStatus.READY)
@@ -78,7 +80,7 @@ def review_episode(episode, style=None):
             continue
         if c.pk not in refs:
             issues.append(_issue("character_without_ref", "warning", f"角色「{c.name}」缺少定妆照"))
-        if not c.voice_profile_id:
+        if voice_required and not c.voice_profile_id:
             issues.append(_issue("character_without_voice", "warning", f"角色「{c.name}」未绑定声线"))
 
     lo, hi = _duration_range(style)

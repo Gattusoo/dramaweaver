@@ -205,7 +205,9 @@ def estimate_generation_cost(play, action: str, target_id: int) -> dict:
 
     image_unit = _unit_cost(play, ProviderType.IMAGE)
     tts_unit = _unit_cost(play, ProviderType.TTS)
-    dialogue_shots = [s for s in shots if (s.dialogue or "").strip()]
+    from ..pipeline.dispatcher import tts_enabled
+    dialogue_shots = ([s for s in shots if (s.dialogue or "").strip()]
+                      if tts_enabled(play) else [])
     # TTS 按语音时长（秒）计价：中文语速约 4 字/秒，标点不计；
     # 每条对白保底 0.5s（TTS 按实际音频秒数计费，非按次）
     speech_seconds = sum(

@@ -14,11 +14,13 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import httpx
 from celery import shared_task
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
 from apps.core.utils import media as media_utils
@@ -30,6 +32,10 @@ from .models import (
 from .pipeline.gen_params import resolve_gen_params
 from .pipeline.generation import fingerprint_of, normalize_spec, upstream_refs
 from .pipeline.local_backend import PAID_CHECKPOINT, _backend
+from .pipeline.script_draft import (
+    ScriptDraftError, normalize_character_name, script_draft_from_asset,
+    sync_scenes, validate_script_draft,
+)
 from apps.ai_gateway.gateway import AIGatewayError
 from apps.distribution.models import Publication, SubtitleSourceType, SubtitleStatus, SubtitleTrack
 
@@ -422,47 +428,61 @@ def generate_episode_script(record_id):
         templates = (config.prompt_templates or {}) if config else {}
         system = templates.get(
             "episode_script_system",
-            "你是短剧编剧，输出单集剧本，格式为 JSON {\"scenes\": [...]}。",
+            "你是短剧编剧，输出单集剧本，格式为 JSON "
+            "{\"characters\": [...], \"scenes\": [...]}。",
         )
         prompt = (
-            f"短剧：{play.title}\n大纲：{outline_text}\n角色：\n{characters}\n"
-            f"请生成第 {episode.episode_number} 集剧本，包含场景列表，"
-            f"每个场景含 scene_number, location, time_of_day, description, mood。"
+            f"短剧：{play.title}\n大纲：{outline_text}\n已有角色：\n{characters}\n"
+            f"请生成第 {episode.episode_number} 集剧本，严格返回 JSON：\n"
+            "{{\"characters\":[{{\"key\":\"c1\",\"name\":\"林晚\","
+            "\"role\":\"PROTAGONIST|SUPPORTING|ANTAGONIST\","
+            "\"description\":\"...\",\"appearance_prompt\":\"...\","
+            "\"gender_hint\":\"MALE|FEMALE|UNKNOWN\"}}],"
+            "\"scenes\":[{{\"scene_number\":1,\"location\":\"...\","
+            "\"time_of_day\":\"DAY|NIGHT|DUSK|DAWN\",\"description\":\"...\","
+            "\"mood\":\"...\",\"beats\":["
+            "{\"type\":\"dialogue\",\"character_key\":\"c1\",\"dialogue\":\"...\"},"
+            "{\"type\":\"action\",\"action\":\"...\"}]}}]}}\n"
+            "要求：characters 非空且 key 唯一；每个场景 beats 非空；"
+            "对白必须引用 characters.key，不要把对白写进 action。"
         )
         result = _gateway(play).call(
             "LLM", config, play=play, task_record=record, episode=episode,
             prompt=prompt, system_prompt=system, response_format={"type": "json_object"},
         )
-        scenes = _parse_json(result["text"])
-        scene_list = scenes.get("scenes", []) if isinstance(scenes, dict) else scenes
-        if not isinstance(scene_list, list):
-            scene_list = [{"scene_number": 1, "description": result["text"]}]
-        if not scene_list:
-            # LLM 返回 {"scenes": []} 或只含 error 字段：这是解析成功但内容为空的
-            # 失败生成，绝不能当成“本集没有场景”去覆盖——下面的清理会删光既有场景
-            # （级联删镜头、素材外键置空）且任务仍标成功，用户数据不可恢复。
-            raise ValueError("剧本生成返回空场景列表，已保留原有剧本")
-        created = []
-        for i, sc in enumerate(scene_list, start=1):
-            # update_or_create：重做/驳回后重跑时用新内容覆盖旧场景
-            scene, _ = Scene.objects.update_or_create(
-                episode=episode, scene_number=sc.get("scene_number", i),
-                defaults={
-                    "location": sc.get("location", ""),
-                    "time_of_day": sc.get("time_of_day", "DAY"),
-                    "description": sc.get("description", ""),
-                    "mood": sc.get("mood", ""),
+        try:
+            parsed = _parse_json(result["text"])
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"剧本 JSON 解析失败：{exc}") from exc
+        try:
+            draft = validate_script_draft(
+                parsed, require_characters=True, source="generated")
+        except ScriptDraftError as exc:
+            # 校验必须在任何 Scene/Asset 写入之前：失败不覆盖旧剧本
+            raise ValueError(f"剧本结构非法：{exc}") from exc
+
+        confirm_remove = bool((record.input_summary or {}).get("confirm_remove"))
+        with transaction.atomic():
+            scenes, removed = sync_scenes(
+                episode, draft, confirm_remove=confirm_remove)
+            scene_ids = [scene.pk for scene in scenes]
+            asset = Asset.objects.create(
+                play=play, episode=episode, asset_type=AssetType.EPISODE_SCRIPT,
+                status=AssetStatus.READY,
+                metadata={
+                    "text": result["text"],
+                    "script_draft": draft,
+                    "scenes": scene_ids,
+                    "removed_scene_numbers": removed,
+                    "usage": result.get("usage", {}),
                 },
+                ai_model=result.get("model", ""), cost=result.get("cost", 0),
             )
-            created.append(scene.pk)
-        # 新剧本变短时移除多余旧场景，避免残留场景继续被合成
-        Scene.objects.filter(episode=episode).exclude(pk__in=created).delete()
-        asset = Asset.objects.create(
-            play=play, episode=episode, asset_type=AssetType.EPISODE_SCRIPT,
-            status=AssetStatus.READY, metadata={"text": result["text"], "scenes": created},
-            ai_model=result.get("model", ""), cost=result.get("cost", 0),
-        )
-        return {"asset_id": asset.pk, "scene_ids": created}
+        return {
+            "asset_id": asset.pk, "scene_ids": scene_ids,
+            "removed_scene_numbers": removed,
+            "character_keys": [c["key"] for c in draft["characters"]],
+        }
     return _run(record_id, work)
 
 
@@ -503,6 +523,29 @@ def generate_character_ref(record_id):
 
 # ─── Step 4 分镜拆解 ───────────────────────────────────────────────────────
 
+STORYBOARD_SHOT_TARGET = 20
+STORYBOARD_SHOT_MIN = 15
+STORYBOARD_SHOT_MAX = 25
+
+
+def _storyboard_shot_budget(episode, scene):
+    """把单集 15–25 镜的预算按场景均分；返回 (本场目标, 本集场数)。
+
+    分镜任务按场景并发/串行执行，单场无法知道全集最终结果，因此用确定性的
+    场景顺序分配预算：前 remainder 场多 1 镜，保证常规场景数下总和为 20。
+    场景数超过预算时每场至少 1 镜，最终总量由 flow/任务告警，不硬失败。
+    """
+    scene_ids = list(episode.scenes.order_by("scene_number").values_list("pk", flat=True))
+    count = max(1, len(scene_ids))
+    try:
+        index = scene_ids.index(scene.pk)
+    except ValueError:
+        index = 0
+    base, remainder = divmod(STORYBOARD_SHOT_TARGET, count)
+    target = max(1, base + (1 if index < remainder else 0))
+    return target, count
+
+
 @shared_task(name="shortplay.tasks.generate_storyboard", **_TASK_RETRY)
 def generate_storyboard(record_id):
     def work(record):
@@ -510,15 +553,51 @@ def generate_storyboard(record_id):
         episode = scene.episode
         play = episode.play
         config = _config(play)
+        script_asset = Asset.objects.filter(
+            play=play, episode=episode, asset_type=AssetType.EPISODE_SCRIPT,
+            status=AssetStatus.READY,
+        ).order_by("-version").first()
+        draft = script_draft_from_asset(script_asset) if script_asset else None
+        scene_draft = None
+        if draft:
+            scene_draft = next(
+                (s for s in draft.get("scenes", [])
+                 if int(s.get("scene_number") or 0) == scene.scene_number),
+                None,
+            )
+        draft_characters = draft.get("characters", []) if draft else []
+        character_names = {c["key"]: c["name"] for c in draft_characters}
+        scene_text = (scene_draft or {}).get("description") or scene.description or ""
+        beat_lines = []
+        for beat in (scene_draft or {}).get("beats", []):
+            if beat["type"] == "dialogue":
+                name = character_names.get(beat["character_key"], beat["character_key"])
+                beat_lines.append(f"{name}：{beat['dialogue']}")
+            else:
+                beat_lines.append(beat["action"])
+        if not beat_lines:
+            beat_lines.append(scene_text)
+        character_lines = "\n".join(
+            f"- key={c['key']} {c['name']}（{c['role']}）：{c['description']}"
+            for c in draft_characters
+        )
         templates = (config.prompt_templates or {}) if config else {}
         system = templates.get(
             "storyboard_system",
             "你是分镜师，输出镜头列表，格式为 JSON {\"shots\": [...]}。",
         )
+        shot_target, scene_count = _storyboard_shot_budget(episode, scene)
         prompt = (
-            f"场景 {scene.scene_number}：{scene.description}\n情绪：{scene.mood}\n"
-            f"请拆解为分镜，每个镜头含 shot_number, shot_type, visual_prompt, "
-            f"dialogue, action_note, emotion_tag, duration_estimate。"
+            f"场景 {scene.scene_number}（{scene.location or '未标注地点'}/"
+            f"{scene.time_of_day}）：{scene_text}\n"
+            f"情绪：{scene.mood}\n角色：\n{character_lines or '（未提供角色表）'}\n"
+            f"场景正文与对白：\n" + "\n".join(beat_lines) + "\n"
+            f"请拆解为约 {shot_target} 个分镜（本集共 {scene_count} 场，"
+            f"全集目标 {STORYBOARD_SHOT_MIN}–{STORYBOARD_SHOT_MAX} 镜，单镜 3–6 秒），每个镜头含 "
+            "shot_number, shot_type, visual_prompt, dialogue, "
+            "dialogue_character_key, action_note, emotion_tag, duration_estimate。\n"
+            "有对白的镜头 dialogue_character_key 必须取上面角色表的 key；"
+            "无对白镜头该字段留空。不要遗漏场景中的任何对白。"
         )
         result = _gateway(play).call(
             "LLM", config, play=play, task_record=record, episode=episode, scene=scene,
@@ -531,27 +610,78 @@ def generate_storyboard(record_id):
         if not shots:
             # 同剧本任务：空镜头列表会让下面的清理删光本场既有镜头，直接判失败保留原数据
             raise ValueError("分镜生成返回空镜头列表，已保留原有分镜")
+
+        play_characters = list(play.characters.all())
+        char_by_name = {normalize_character_name(c.name): c for c in play_characters}
+        char_by_pk = {c.pk: c for c in play_characters}
+        key_to_character = {}
+        for character in draft_characters:
+            found = char_by_name.get(normalize_character_name(character["name"]))
+            if found is not None:
+                key_to_character[character["key"]] = found
+
+        warnings = []
         shot_ids = []
+        unassigned = []
+        generated_dialogues = Counter()
+        llm_model = getattr(config, "llm_model", None)
         for i, sh in enumerate(shots, start=1):
             number = sh.get("shot_number", i)
+            dialogue_text = str(sh.get("dialogue") or "").strip()
+            character = None
+            raw_key = str(sh.get("dialogue_character_key")
+                          or sh.get("character_key") or "").strip()
+            raw_character = sh.get("dialogue_character_name") or sh.get("dialogue_character")
+            if raw_key:
+                character = key_to_character.get(raw_key)
+            if character is None and raw_character not in (None, ""):
+                if isinstance(raw_character, int) or str(raw_character).isdigit():
+                    character = char_by_pk.get(int(raw_character))
+                else:
+                    character = key_to_character.get(str(raw_character))
+                    if character is None:
+                        character = char_by_name.get(
+                            normalize_character_name(raw_character))
+            if dialogue_text and character is None:
+                unassigned.append({"shot_number": number, "dialogue": dialogue_text})
+            if dialogue_text:
+                generated_dialogues[dialogue_text] += 1
+            duration = sh.get("duration_estimate", 0) or 0
+            try:
+                duration = int(duration)
+            except (TypeError, ValueError):
+                duration = 0
+            if duration and not 3 <= duration <= 6:
+                warnings.append({
+                    "code": "storyboard_duration",
+                    "message": f"镜头 {number} 时长 {duration}s，建议 3–6s",
+                    "shot_number": number,
+                })
             fields = {
                 "shot_type": sh.get("shot_type", "MEDIUM"),
                 "visual_prompt": sh.get("visual_prompt", ""),
-                "dialogue": sh.get("dialogue", ""),
+                "dialogue": dialogue_text,
+                "dialogue_character": character,
                 "action_note": sh.get("action_note", ""),
                 "emotion_tag": sh.get("emotion_tag", ""),
-                "duration_estimate": sh.get("duration_estimate", 0) or 0,
+                "duration_estimate": duration,
             }
             old = Shot.objects.filter(scene=scene, shot_number=number).first()
             # update_or_create：重做后覆盖旧镜头内容，避免沿用旧画面/时长
             shot, _ = Shot.objects.update_or_create(scene=scene, shot_number=number, defaults=fields)
             if old is not None:
-                # 画面/对白变了：旧图片/配音作废（级联失效成片），dispatch_image_and_tts 才会重新生成，
+                # 画面/对白/声线角色变了：旧图片/配音作废（级联失效成片），
+                # dispatch_image_and_tts 才会重新生成，
                 # 否则会出现"字幕是新台词、画面和配音还是旧的"
                 stale = []
                 if old.visual_prompt != fields["visual_prompt"]:
                     stale.append(AssetType.IMAGE)
-                if old.dialogue != fields["dialogue"]:
+                new_character_id = (
+                    fields["dialogue_character"].pk
+                    if fields["dialogue_character"] else None
+                )
+                if (old.dialogue != fields["dialogue"]
+                        or old.dialogue_character_id != new_character_id):
                     stale.append(AssetType.AUDIO)
                     # 对白变了：该集自动字幕（AUTO）过时，标废弃以便合成前重新生成；
                     # SubtitleTrack 非 Asset 无 supersede 链，需在此显式作废。
@@ -566,18 +696,81 @@ def generate_storyboard(record_id):
                 play=play, episode=episode, scene=scene, shot=shot,
                 asset_type=AssetType.STORYBOARD, status=AssetStatus.READY,
             ).delete()
-            Asset.objects.create(
+            spec = normalize_spec(
+                target_type=AssetType.STORYBOARD,
+                direct_content={"scene_number": scene.scene_number, "shot": sh},
+                model=llm_model,
+                upstream=upstream_refs([script_asset] if script_asset else []),
+            )
+            if script_asset is not None:
+                spec["source_script_version"] = script_asset.version
+            storyboard_asset = Asset.objects.create(
                 play=play, episode=episode, scene=scene, shot=shot,
                 asset_type=AssetType.STORYBOARD, status=AssetStatus.READY,
-                metadata={"text": json.dumps(sh, ensure_ascii=False)},
+                generation_spec=spec, input_fingerprint=fingerprint_of(spec),
+                metadata={
+                    "text": json.dumps(sh, ensure_ascii=False),
+                    "dialogue_character_key": raw_key or None,
+                    "unassigned_dialogue": bool(dialogue_text and character is None),
+                },
             )
+            if script_asset is not None:
+                _link_upstream(storyboard_asset, [script_asset])
             shot_ids.append(shot.pk)
+
+        missing_beats = []
+        if scene_draft:
+            # 同句对白可能出现多次；按出现次数消耗，避免一个镜头掩盖另一条
+            # 同句 beat 的缺失（与 flow 的 missing_dialogue_beats 口径一致）。
+            remaining = Counter(generated_dialogues)
+            for beat in scene_draft.get("beats", []):
+                if beat["type"] != "dialogue":
+                    continue
+                dialogue = beat["dialogue"]
+                if remaining[dialogue] > 0:
+                    remaining[dialogue] -= 1
+                    continue
+                missing_beats.append({
+                    "character_key": beat["character_key"],
+                    "dialogue": dialogue,
+                })
+            if missing_beats:
+                warnings.append({
+                    "code": "missing_dialogue_beats",
+                    "message": f"{len(missing_beats)} 条剧本对白未落入分镜",
+                    "beats": missing_beats,
+                })
+        if unassigned:
+            warnings.append({
+                "code": "unassigned_dialogue",
+                "message": f"{len(unassigned)} 个有对白镜头未匹配角色",
+                "shots": unassigned,
+            })
+
         # 新分镜镜头数变少时删除多余旧镜头，否则它们的旧画面/配音仍会被合成进成片
         for extra in scene.shots.exclude(pk__in=shot_ids):
             for a in Asset.objects.filter(shot=extra).exclude(status=AssetStatus.SUPERSEDED):
                 a.mark_superseded_recursive()
             extra.delete()
-        return {"shot_ids": shot_ids}
+        # 单集 15–25 镜是全集约束；只有本集所有场景都已有镜头时才判断总量，
+        # 避免并发/串行生成过程中单场完成就误报“全集不足”。
+        episode_scenes = list(episode.scenes.all())
+        episode_total = sum(s.shots.count() for s in episode_scenes)
+        if (episode_scenes and all(s.shots.exists() for s in episode_scenes)
+                and not STORYBOARD_SHOT_MIN <= episode_total <= STORYBOARD_SHOT_MAX):
+            warnings.append({
+                "code": "storyboard_shot_count",
+                "message": f"本集分镜数 {episode_total}，建议 "
+                           f"{STORYBOARD_SHOT_MIN}–{STORYBOARD_SHOT_MAX}",
+                "episode": episode.pk,
+            })
+        return {
+            "shot_ids": shot_ids,
+            "warnings": warnings,
+            "unassigned_dialogue": unassigned,
+            "missing_dialogue_beats": missing_beats,
+            "source_script_version": script_asset.version if script_asset else None,
+        }
     return _run(record_id, work)
 
 
@@ -744,10 +937,20 @@ def generate_tts(record_id):
         if not shot.dialogue:
             return {"skipped": True, "reason": "no_dialogue"}
         play = shot.scene.episode.play
+        from .pipeline.dispatcher import tts_enabled
+        if not tts_enabled(play):
+            # 开关关闭后残留/在途的 TTS 任务不再调用供应商，直接成功跳过。
+            return {"skipped": True, "reason": "tts_disabled"}
         config = _config(play)
         voice_id = ""
         if shot.dialogue_character and shot.dialogue_character.voice_profile:
             voice_id = shot.dialogue_character.voice_profile.voice_id
+        if not voice_id:
+            # creator flow 派发时显式标记 require_voice：无声线直接失败，由 flow 提示选声线；
+            # legacy/自动推进任务不标记，继续走适配器默认音色（Edge TTS 等支持空 voice_id）。
+            if (record.input_summary or {}).get("require_voice"):
+                raise ValueError(
+                    f"镜头 {shot.shot_number} 有对白但未绑定有效声线（no_voice）")
         # 生成规格 + 指纹（Stage A2 任务 2.5）：对白文本+声线+模型定格；同指纹复用
         audio_ups = _shot_upstream_assets(shot, include_script=True, include_char_ref=False)
         spec = normalize_spec(
@@ -1791,6 +1994,9 @@ def _compose(record, preview=False):
     if not shots:
         raise ValueError("该集无分镜，无法合成视频")
     trim_voice = style.get("voice_trim_silence", True) is not False
+    # TTS 可选：关闭时不得消费历史 AUDIO，否则开关对已生成过配音的项目无效。
+    from .pipeline.dispatcher import tts_enabled
+    use_voice = tts_enabled(play)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -1807,7 +2013,8 @@ def _compose(record, preview=False):
             if not image_asset or not image_asset.artifact_url:
                 missing.append(shot.shot_number)
                 continue
-            voice_path, voice_asset = _shot_voice(tmp, play, shot)
+            voice_path, voice_asset = (
+                _shot_voice(tmp, play, shot) if use_voice else (None, None))
             if voice_path and trim_voice:
                 voice_path = _trim_voice(tmp, voice_path)
             voice_seconds = _voice_duration(voice_path, voice_asset) if voice_path else 0.0
@@ -2205,15 +2412,17 @@ def generate_subtitle(record_id):
         track, created = generate_subtitle_track(episode, language="zh-CN")
         # 字幕轨就绪（合成烧录所需）后继续素材齐备时的合成编排；
         # 若素材尚未齐备或已在进行中合成，本调用为空操作。
-        try:
-            from .pipeline.dispatcher import maybe_dispatch_video_compose
-            maybe_dispatch_video_compose(episode)
-        except Exception:
-            # 编排（合成派发）失败时回滚刚创建的字幕轨：避免留下 READY 字幕
-            # 却无合成被派发、且素材不再变化而无人再触发的 stall。
-            if created:
-                track.delete()
-            raise
+        # creator flow（auto_advance=false）下合成为显式步骤，这里不得后台补派。
+        from .pipeline.dispatcher import auto_advance_enabled, maybe_dispatch_video_compose
+        if auto_advance_enabled(episode.play):
+            try:
+                maybe_dispatch_video_compose(episode)
+            except Exception:
+                # 编排（合成派发）失败时回滚刚创建的字幕轨：避免留下 READY 字幕
+                # 却无合成被派发、且素材不再变化而无人再触发的 stall。
+                if created:
+                    track.delete()
+                raise
         return {"subtitle_track_id": track.pk, "created": created}
     return _run(record_id, work)
 

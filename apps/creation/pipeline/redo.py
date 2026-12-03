@@ -65,13 +65,15 @@ def _shot_ready_assets(shot, asset_types):
 
 def _dispatch_materials(shot, asset_types):
     """按选择类型派发素材生成（显式 redo：input_summary.redo=True 跳过指纹复用）。"""
-    from .dispatcher import _material_pending
+    from .dispatcher import _material_pending, tts_enabled
     play = shot.scene.episode.play
     episode = shot.scene.episode
     records = []
     for asset_type, task_type in ((AssetType.IMAGE, TaskType.IMAGE_GEN),
                                   (AssetType.AUDIO, TaskType.TTS_GEN)):
         if asset_type not in asset_types:
+            continue
+        if asset_type == AssetType.AUDIO and not tts_enabled(play):
             continue
         has_ready = Asset.objects.filter(
             play=play, shot=shot, asset_type=asset_type, status=AssetStatus.READY,
