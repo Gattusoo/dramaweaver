@@ -316,6 +316,10 @@ class DeploymentModeSettingsTests(unittest.TestCase):
         # 本机 env.py 的通配/遗留值不进测试（各用例显式设置需要的值）
         conf.env.ALLOWED_HOSTS = []
         conf.env.DEPLOYMENT_MODE = "shared"
+        # 本机 local 配置（env.py）不得泄漏进 shared 缺省断言：
+        # CREATION_TASK_BACKEND=local 会让 test_default_is_shared 误判。
+        conf.env.CREATION_TASK_BACKEND = None
+        conf.env.LOCAL_DATA_DIR = None
 
     def tearDown(self):
         os.environ.clear()
