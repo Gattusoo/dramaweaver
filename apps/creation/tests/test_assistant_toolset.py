@@ -259,6 +259,14 @@ class GenerationRequestTests(ToolsetMixin, APITestCase):
             "action": "redo_scene", "target_id": self.foreign_scene.pk, "summary": "s"})
         self.assertTrue(err)
 
+    def test_tts_disabled_estimate_excludes_audio(self):
+        """tts_enabled=false：预计任务只计图片，配音不计入（与派发一致）。"""
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        p = self.propose("request_generation", {"action": "redo_scene",
+                                                "target_id": self.scene.pk, "summary": "s"})
+        self.assertEqual(p.payload["estimated_tasks"], 3)  # 3 张图，无配音
+
 
 class ReviewTests(ToolsetMixin, TestCase):
     """任务 6.1-6.2。"""
@@ -284,6 +292,16 @@ class ReviewTests(ToolsetMixin, TestCase):
         short = next(i for i in r["issues"] if i["code"] == "duration_too_short")
         self.assertEqual((short["scene_number"], short["shot_number"]), (1, 1))
         self.assertEqual(r["stats"]["shots"], 3)
+
+    def test_tts_disabled_does_not_flag_audio_or_voice(self):
+        """tts_enabled=false：缺配音/缺声线不再作为 review 问题。"""
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        self.s2.dialogue_character = self.hero
+        self.s2.save()
+        r, codes = self.codes()
+        self.assertNotIn("missing_audio", codes)
+        self.assertNotIn("character_without_voice", codes)
 
     def test_clean_episode(self):
         provider = AIProvider.objects.create(name="t", provider_type="TTS", base_url="https://t", api_key_encrypted="")

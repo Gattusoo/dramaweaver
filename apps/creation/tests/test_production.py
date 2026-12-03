@@ -85,8 +85,16 @@ class OutlineTest(BaseProdTest):
 class EpisodeScriptTest(BaseProdTest):
     def test_episode_script_creates_scenes(self):
         gw = FakeGateway({
-            "LLM": {"text": '{"scenes": [{"scene_number": 1, "description": "办公室", "mood": "紧张"}, '
-                             '{"scene_number": 2, "description": "天台"}]}'}
+            "LLM": {"text": (
+                '{"characters": [{"key": "c1", "name": "林晚", '
+                '"role": "PROTAGONIST", "gender_hint": "FEMALE"}], '
+                '"scenes": ['
+                '{"scene_number": 1, "description": "办公室", "mood": "紧张", '
+                '"beats": [{"type": "dialogue", "character_key": "c1", '
+                '"dialogue": "你逃不了"}]}, '
+                '{"scene_number": 2, "description": "天台", '
+                '"beats": [{"type": "action", "action": "林晚跑向天台"}]}]}'
+            )}
         })
         with patch("apps.creation.tasks._gateway", return_value=gw):
             r = self.record(TaskType.EPISODE_SCRIPT, episode=self.episode)
@@ -95,6 +103,9 @@ class EpisodeScriptTest(BaseProdTest):
         asset = Asset.objects.get(play=self.play, episode=self.episode,
                                   asset_type=AssetType.EPISODE_SCRIPT)
         self.assertEqual(asset.status, AssetStatus.READY)
+        self.assertEqual(
+            asset.metadata["script_draft"]["scenes"][0]["beats"][0]["dialogue"],
+            "你逃不了")
 
 
 class CharacterRefTest(BaseProdTest):

@@ -520,7 +520,11 @@ class SceneRedoUpdateTests(TestCase):
         rec = TaskRecord.objects.create(play=play, episode=ep, task_type=TaskType.EPISODE_SCRIPT)
         with patch("apps.creation.tasks._config", return_value=None), \
              patch("apps.creation.tasks._gateway") as gw:
-            gw.return_value.call.return_value = {"text": '{"scenes":' + scene_list + '}', "cost": 0}
+            gw.return_value.call.return_value = {
+                "text": ('{"characters": [{"key": "c1", "name": "林晚", '
+                         '"role": "PROTAGONIST"}], "scenes":' + scene_list + '}'),
+                "cost": 0,
+            }
             generate_episode_script(rec.pk)
         return rec
 
@@ -530,7 +534,8 @@ class SceneRedoUpdateTests(TestCase):
         ep = Episode.objects.create(play=play, episode_number=1)
         Scene.objects.create(episode=ep, scene_number=1, description="旧")
         Scene.objects.create(episode=ep, scene_number=2, description="将被删除")
-        self._run(play, ep, '[{"scene_number":1,"description":"新","mood":"喜","location":"家"}]')
+        self._run(play, ep, '[{"scene_number":1,"description":"新","mood":"喜","location":"家",'
+                            '"beats":[{"type":"action","action":"林晚进门"}]}]')
         self.assertEqual(Scene.objects.filter(episode=ep).count(), 1)
         s = Scene.objects.get(episode=ep, scene_number=1)
         self.assertEqual(s.description, "新")

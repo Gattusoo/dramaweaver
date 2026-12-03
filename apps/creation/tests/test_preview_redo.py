@@ -192,6 +192,18 @@ class SelectiveRedoTests(RedoFixture, TestCase):
                                 version=1)
         self.assertEqual(img.status, AssetStatus.READY)
 
+    def test_tts_disabled_skips_audio_dispatch(self):
+        """tts_enabled=false：重做只派 IMAGE，不派 TTS。"""
+        self.mk_asset(self.shot1, AssetType.IMAGE)
+        self.mk_asset(self.shot1, AssetType.AUDIO)
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        with patch("apps.creation.pipeline.dispatcher.send_task",
+                   return_value=MagicMock(id="x")) as send:
+            redo(self.play, RedoGranularity.SHOT, self.shot1.pk)
+        names = [c[0][0] for c in send.call_args_list]
+        self.assertEqual(names, ["shortplay.tasks.generate_image"])
+
     def test_redo_marks_superseded_keeps_history(self):
         """重做将旧资产 SUPERSEDED（历史保留）并派发新任务。"""
         img = self.mk_asset(self.shot1, AssetType.IMAGE)

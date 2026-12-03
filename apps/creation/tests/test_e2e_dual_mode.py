@@ -30,9 +30,13 @@ def _gateway():
     return FakeGateway({
         "LLM": {"text": json.dumps({
             "outline": "三幕大纲",
-            "scenes": [{"scene_number": 1, "description": "办公室", "mood": "紧张"}],
+            "characters": [{"key": "c1", "name": "林晚",
+                            "role": "PROTAGONIST", "gender_hint": "FEMALE"}],
+            "scenes": [{"scene_number": 1, "description": "办公室", "mood": "紧张",
+                        "beats": [{"type": "dialogue", "character_key": "c1",
+                                   "dialogue": "台词"}]}],
             "shots": [{"shot_number": 1, "visual_prompt": "近景", "dialogue": "台词",
-                       "shot_type": "MEDIUM"}],
+                       "dialogue_character_key": "c1", "shot_type": "MEDIUM"}],
         })},
         "IMAGE": {"image_bytes": b"E2E-IMG", "url": ""},
         "TTS": {"audio_bytes": b"E2E-AUDIO", "url": ""},
@@ -90,6 +94,16 @@ class DualModeE2ETests(TestCase):
             name="配方", llm_model=self.model, created_by=self.user,
             prompt_templates={"outline_system": "你是编剧",
                               "episode_script_system": "你是编剧"})
+        from apps.creation.models import Character, VoiceProfile
+        self.voice = VoiceProfile.objects.create(
+            name="女主声线", gender="FEMALE", provider=self.provider,
+            voice_id="voice-e2e")
+
+    def _ensure_character(self, play):
+        from apps.creation.models import Character
+        return Character.objects.create(
+            play=play, name="林晚", role="PROTAGONIST",
+            appearance_prompt="", voice_profile=self.voice)
 
     def _mk_play(self):
         play = Play.objects.create(
@@ -97,6 +111,7 @@ class DualModeE2ETests(TestCase):
             created_by=self.user, audit_mode=AuditMode.NONE,
             gen_params={"aspect_ratio": "9:16"})
         Episode.objects.create(play=play, episode_number=1)
+        self._ensure_character(play)
         return play
 
     def _mk_shot(self, play):
@@ -105,7 +120,8 @@ class DualModeE2ETests(TestCase):
         episode = play.episodes.first()
         scene = Scene.objects.create(episode=episode, scene_number=1)
         return Shot.objects.create(scene=scene, shot_number=1,
-                                    visual_prompt="近景", dialogue="台词")
+                                    visual_prompt="近景", dialogue="台词",
+                                    dialogue_character=play.characters.first())
 
     def _contract(self, play):
         """产物契约：类型集合/内容摘要/任务状态/结构——模式间可比。"""

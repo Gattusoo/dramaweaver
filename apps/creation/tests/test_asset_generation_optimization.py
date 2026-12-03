@@ -397,6 +397,18 @@ class BatchGenerateTests(OptimFixture, APITestCase):
         data = self._data(resp)
         self.assertEqual(data["summary"]["shot_count"], 3)
 
+    def test_tts_disabled_skips_audio(self):
+        """tts_enabled=false：批量只派图片，全部配音目标 skipped(tts_disabled)。"""
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        resp = self._post(self.owner, {"scope": "scene", "target_id": self.scene.pk})
+        data = self._data(resp)
+        self.assertEqual({d["asset_type"] for d in data["dispatched"]}, {"IMAGE"})
+        self.assertEqual(data["summary"]["dispatched"], 3)
+        reasons = [s["reason"] for s in data["skipped"]]
+        # 开关关闭优先于 no_dialogue：3 个镜头都有 AUDIO 目标被跳过
+        self.assertEqual(reasons.count("tts_disabled"), 3)
+
 
 # ═══ 配置接线 ════════════════════════════════════════════════════════════
 

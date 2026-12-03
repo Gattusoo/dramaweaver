@@ -354,3 +354,27 @@ class Phase1CostEstimatePendingTests(PreviewFixture):
         est = PV.cost_estimate(p)
         self.assertEqual(est["estimated_cost"], "0.0500")
         self.assertNotIn("basis", est)
+
+    def test_tts_disabled_excludes_audio_cost(self):
+        """tts_enabled=false：AUDIO 不重生成，impacted 中的 AUDIO 不计费用。"""
+        a1 = self.seed_asset(asset_type=AssetType.IMAGE, shot=self.shot)
+        a2 = self.seed_asset(asset_type=AssetType.AUDIO, shot=self.shot)
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        p = _make_proposal(self.play, self.session, ProposalKind.SHOT,
+                           target_shot=self.shot, impacted_asset_ids=[a1.pk, a2.pk])
+        est = PV.cost_estimate(p)
+        self.assertEqual(est["assets"], {"IMAGE": 1})
+        self.assertEqual(est["estimated_cost"], "0.0500")
+        self.assertEqual({b["asset_type"] for b in est["breakdown"]}, {"IMAGE"})
+
+    def test_tts_disabled_pending_estimate_images_only(self):
+        """tts_enabled=false：无 READY 资产的待生成估算只计图片。"""
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        p = _make_proposal(self.play, self.session, ProposalKind.GENERATION,
+                           target_scene=self.scene, impacted_asset_ids=[],
+                           payload={"action": "redo_scene", "target_id": self.scene.pk})
+        est = PV.cost_estimate(p)
+        self.assertEqual({b["asset_type"] for b in est["breakdown"]}, {"IMAGE"})
+        self.assertEqual(est["estimated_cost"], "0.0500")

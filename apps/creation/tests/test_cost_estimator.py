@@ -143,6 +143,16 @@ class GenerationCostTests(CostFixture):
         self.assertEqual(est["estimated_cost"], "0.0500")
         self.assertEqual(len(est["breakdown"]), 1)
 
+    def test_tts_disabled_excludes_tts_cost(self):
+        """tts_enabled=false：配音不派发，估算不计 TTS 费用与秒数。"""
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        est = CE.estimate_generation_cost(self.play, "redo_shot", self.s1.pk)
+        self.assertEqual(est["dialogue_shots"], 0)
+        self.assertEqual(est["speech_seconds"], 0)
+        self.assertEqual(est["estimated_cost"], "0.0500")
+        self.assertEqual([b["provider_type"] for b in est["breakdown"]], ["IMAGE"])
+
     def test_redo_scene_counts_all_shots(self):
         est = CE.estimate_generation_cost(self.play, "redo_scene", self.scene.pk)
         # 3 shots: 3×0.05 + TTS 0.02×1.5s（"台词一"+"台词三"各0.75s）= 0.18

@@ -248,7 +248,8 @@ class DispatchDedupeTests(FixtureMixin, TestCase):
     def test_character_ref_not_dispatched_twice(self):
         from apps.creation.models import Character
         from apps.creation.pipeline.dispatcher import dispatch_character_ref
-        Character.objects.create(play=self.play, name="甲")
+        Character.objects.create(play=self.play, name="甲",
+                                appearance_prompt="甲的外貌")
         dispatch_character_ref(self.play)
         dispatch_character_ref(self.play)
         self.assertEqual(

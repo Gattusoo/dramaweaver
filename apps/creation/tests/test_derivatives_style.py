@@ -13,10 +13,11 @@ from rest_framework.test import APITestCase
 
 from apps.core.utils import media
 from apps.creation import tasks
+from apps.ai_gateway.models import AIProvider
 from apps.creation.models import (
-    Asset, AssetDependency, AssetLibrary, AssetStatus, AssetType, Episode, EpisodeStatus,
-    MemberRole, MemberStatus, Play, PlayMember, Scene, Shot, TaskRecord, TaskStatus,
-    TaskType,
+    Asset, AssetDependency, AssetLibrary, AssetStatus, AssetType, Character, Episode,
+    EpisodeStatus, MemberRole, MemberStatus, Play, PlayMember, Scene, Shot, TaskRecord,
+    TaskStatus, TaskType, VoiceProfile,
 )
 from apps.core.system.models import (
     CustomUser, UserRole,
@@ -605,6 +606,16 @@ class IngestValidationTests(TestCase):
         self.ep = Episode.objects.create(play=self.play, episode_number=1)
         self.scene = Scene.objects.create(episode=self.ep, scene_number=1)
         self.shot = Shot.objects.create(scene=self.scene, shot_number=1, dialogue="台词")
+        # TTS 生产契约：对白镜头必须绑定有效声线（no_voice 前置校验）
+        provider = AIProvider.objects.create(
+            name="tts", provider_type="TTS", adapter_type="edge",
+            base_url="", api_key_encrypted="", priority=1)
+        voice = VoiceProfile.objects.create(
+            name="声线", gender="FEMALE", provider=provider, voice_id="v1")
+        character = Character.objects.create(
+            play=self.play, name="角色", role="PROTAGONIST", voice_profile=voice)
+        self.shot.dialogue_character = character
+        self.shot.save(update_fields=["dialogue_character"])
 
     def run_gen(self, task, task_type, result):
         rec = TaskRecord.objects.create(play=self.play, episode=self.ep, scene=self.scene, shot=self.shot,
@@ -643,6 +654,37 @@ class IngestValidationTests(TestCase):
         self.assertEqual(rec.status, TaskStatus.SUCCESS)
         asset = Asset.objects.get(shot=self.shot, asset_type=AssetType.AUDIO)
         self.assertEqual((asset.metadata["duration_seconds"], asset.metadata["media_validated"]), (2, False))
+
+    def test_tts_voice_requirement_is_opt_in_for_creator_flow(self):
+        # legacy：无角色/声线且未标记 require_voice → 走适配器默认音色，不失败
+        legacy_shot = Shot.objects.create(
+            scene=self.scene, shot_number=2, dialogue="旧台词")
+        legacy = TaskRecord.objects.create(
+            play=self.play, episode=self.ep, scene=self.scene, shot=legacy_shot,
+            task_type=TaskType.TTS_GEN)
+        with patch("apps.creation.tasks._gateway",
+                   return_value=_GW({"audio_bytes": self.mp3, "duration_seconds": 2})):
+            tasks.generate_tts(legacy.pk)
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.status, TaskStatus.SUCCESS, legacy.error_message)
+        self.assertTrue(Asset.objects.filter(
+            shot=legacy_shot, asset_type=AssetType.AUDIO,
+            status=AssetStatus.READY).exists())
+
+        # creator flow：显式 require_voice=True → 无声线失败，不落音频资产
+        strict_shot = Shot.objects.create(
+            scene=self.scene, shot_number=3, dialogue="新台词")
+        strict = TaskRecord.objects.create(
+            play=self.play, episode=self.ep, scene=self.scene, shot=strict_shot,
+            task_type=TaskType.TTS_GEN, input_summary={"require_voice": True})
+        with self.assertLogs("apps.creation.tasks", "ERROR"), \
+                self.assertRaises(ValueError):
+            tasks.generate_tts(strict.pk)
+        strict.refresh_from_db()
+        self.assertEqual(strict.status, TaskStatus.FAILED)
+        self.assertIn("no_voice", strict.error_message)
+        self.assertFalse(Asset.objects.filter(
+            shot=strict_shot, asset_type=AssetType.AUDIO).exists())
 
     def test_image_bytes(self):
         rec = self.run_gen(tasks.generate_image, TaskType.IMAGE_GEN, {"url": "", "image_bytes": self.png})

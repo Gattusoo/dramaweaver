@@ -13,6 +13,7 @@ from apps.ai_gateway.models import AIModel, AIProvider
 from apps.creation.models import (
     AgentConfig, Asset, AssetDependency, AssetStatus, AssetType, AuditMode, Character,
     Episode, Play, RelationType, Scene, Shot, TaskRecord, TaskStatus, TaskType,
+    VoiceProfile,
 )
 from apps.creation.pipeline.generation import (
     GENERATOR_VERSION, SPEC_SCHEMA_VERSION, fingerprint_of, normalize_spec, upstream_refs,
@@ -180,6 +181,10 @@ class DependencyEdgeTests(TestCase):
         self.scene = Scene.objects.create(episode=self.ep, scene_number=1)
         self.character = Character.objects.create(
             play=self.play, name="主", role="PROTAGONIST")
+        self.voice = VoiceProfile.objects.create(
+            name="声线", gender="FEMALE", provider=self.provider, voice_id="v1")
+        self.character.voice_profile = self.voice
+        self.character.save(update_fields=["voice_profile"])
         self.shot = Shot.objects.create(
             scene=self.scene, shot_number=1, visual_prompt="近景", dialogue="台词")
         self.shot.dialogue_character = self.character
@@ -239,6 +244,34 @@ class DependencyEdgeTests(TestCase):
         self.assertIn(self.script, ups)
         # 定妆照不是音频上游
         self.assertNotIn(self.char_ref, ups)
+
+    def test_dispatch_image_and_tts_skips_audio_when_tts_disabled(self):
+        """legacy 派发：tts_enabled=false 只派 IMAGE，不创建 TTS 任务。"""
+        from unittest.mock import MagicMock
+        from apps.creation.pipeline.dispatcher import dispatch_image_and_tts
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        shot = Shot.objects.create(scene=self.scene, shot_number=2, dialogue="第二句")
+        with patch("apps.creation.pipeline.dispatcher.send_task",
+                   return_value=MagicMock(id="x")):
+            records = dispatch_image_and_tts(shot)
+        self.assertEqual([r.task_type for r in records], [TaskType.IMAGE_GEN])
+
+    def test_generate_tts_skips_when_tts_disabled(self):
+        """在途 TTS 任务遇开关关闭：不调用网关、成功跳过、不产 AUDIO（安全网）。"""
+        self.play.gen_params = {"tts_enabled": False}
+        self.play.save(update_fields=["gen_params"])
+        gw = self.FakeGateway()
+        r = TaskRecord.objects.create(play=self.play, episode=self.ep, scene=self.scene,
+                                      shot=self.shot, task_type=TaskType.TTS_GEN)
+        with patch("apps.creation.tasks._gateway", return_value=gw):
+            result = generate_tts(r.pk)
+        self.assertEqual(result, {"skipped": True, "reason": "tts_disabled"})
+        self.assertEqual(gw.calls, [])
+        self.assertFalse(Asset.objects.filter(shot=self.shot,
+                                              asset_type=AssetType.AUDIO).exists())
+        r.refresh_from_db()
+        self.assertEqual(r.status, TaskStatus.SUCCESS)
 
 
 class ReuseAndRedoTests(TestCase):
