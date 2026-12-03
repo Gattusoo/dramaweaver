@@ -124,7 +124,7 @@ P3 的画布不是新造，底座已经存在：
 - `apps/creation/views/novel.py`：复用生成入口，补内部调用服务层。
 - `apps/creation/tests/test_canvas_agent.py`（新）。
 - `docs/API.md`：提案类型与画布运行契约。
-- 前端契约：画布节点/边映射、提案预览、409 冲突、检查点/撤销 UI（前端仓库实现）。
+- 前端契约：已迁移至 `shortplayweb` `frontend-canvas-runtime-consumption`（2026-12-02）；本仓不代写前端。
 
 ## Acceptance
 

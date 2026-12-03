@@ -75,6 +75,7 @@
 ## 8. 文档与回归
 
 - [x] 8.1 `docs/API.md`：审批端点、状态、错误码
-- [ ] 8.2 前端 OpenSpec（`shortplayweb`）：审批弹层、待办列表、刷新重放、`approval_pending`（按前后端仓库分工，由前端仓实施）
 - [x] 8.3 更新 policy/approval spec 与 proposal
 - [x] 8.4 回归：现有提案/信任/registry/journal 测试全绿（全量 apps.creation 1697 tests OK，2026-11-30）
+
+> 原 8.2 前端审批 UI 已迁移至 `shortplayweb` 仓库 `frontend-policy-approvals-consumption`（2026-12-02）；本仓不再保留前端任务。

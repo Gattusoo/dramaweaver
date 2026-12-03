@@ -54,5 +54,6 @@
 - [ ] 7.1 指标/审计/回放/告警集成测试
 - [ ] 7.2 `docs/API.md`：端点与字段
 - [ ] 7.3 `openspec/specs/assistant/observability/spec.md`
-- [ ] 7.4 前端 OpenSpec：回放页/看板契约
 - [ ] 7.5 运维手册：告警处理、保留策略
+
+> 原 7.4 前端回放页/看板契约已迁移至 `shortplayweb` 仓库 `frontend-observability-replay-consumption`（2026-12-02）；本仓不再保留前端任务。

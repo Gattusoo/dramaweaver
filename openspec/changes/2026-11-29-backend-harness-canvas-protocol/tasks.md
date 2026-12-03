@@ -64,5 +64,6 @@
 - [ ] 8.1 `test_canvas_agent.py` 集成用例
 - [ ] 8.2 回归：`test_canvas_board` / `test_director_stage` / `test_timeline_editing`
 - [ ] 8.3 `docs/API.md`：提案类型、运行、错误码
-- [ ] 8.4 前端 OpenSpec（shortplayweb）：节点/边映射、提案预览、409、检查点/撤销
 - [ ] 8.5 `openspec/specs/assistant/canvas-tools/spec.md`
+
+> 原 8.4 前端契约已迁移至 `shortplayweb` 仓库 `frontend-canvas-runtime-consumption`（2026-12-02）；本仓不再保留前端任务。

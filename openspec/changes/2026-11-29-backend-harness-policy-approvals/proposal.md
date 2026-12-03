@@ -226,7 +226,7 @@ P1-2 恢复集成：
 - `apps/creation/assistant/views.py`、`urls.py`、`serializers.py`：审批 API、`active_task/waiting_task`、发消息/取消/状态语义。
 - 新迁移（审批表 + 状态选择）。
 - `docs/API.md`：审批端点、状态、错误码。
-- 前端契约：审批弹层/待办列表、刷新重放、`approval_pending` 由前端仓库实现，本变更只定义 API。
+- 前端契约：已迁移至 `shortplayweb` `frontend-policy-approvals-consumption`（2026-12-02）；本变更只定义 API。
 
 ## Acceptance
 

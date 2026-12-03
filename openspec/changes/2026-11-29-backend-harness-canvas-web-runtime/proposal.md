@@ -67,14 +67,9 @@ P3-1 解决“Agent 能读写画布”，但网页端还缺运行时：
 - 取消运行会取消已派发且未开始的子任务；已进入生成的任务按既有任务取消语义处理。
 - 取消后写 `run.cancelled`，不删除已产出资产。
 
-### 6. 网页端契约（前端仓库实现）
+### 6. 网页端契约
 
-- React Flow 节点/边映射：`CanvasNode` → node，`parent` → 布局边；引用锚作为节点 data。
-- 运行浮层：状态、进度、失败节点、重试/取消。
-- 提案预览：`CANVAS_OPS` diff 高亮；apply 前 409 冲突提示重新读取。
-- 检查点/撤销：时间线列表 + 还原提案确认。
-- 多端：同一 run 的只读订阅；取消按钮按权限展示。
-- 不使用 PTY/终端；不依赖本地文件系统。
+已迁移至 `shortplayweb` 仓库 `frontend-canvas-runtime-consumption`（2026-12-02）；本仓不再维护前端契约。
 
 ## Non-goals
 
@@ -89,7 +84,7 @@ P3-1 解决“Agent 能读写画布”，但网页端还缺运行时：
 - ADDED `assistant/canvas-web-runtime`：画布运行会话、SSE、恢复、多端附着、取消。
 - MODIFIED `assistant/event-journal`：增加 `scope=canvas` 与画布事件类型。
 - MODIFIED `assistant/realtime-events`：SSE 作为 Web 端主通道。
-- MODIFIED `production/canvas-board`：异步运行契约与前端消费清单。
+- MODIFIED `production/canvas-board`：异步运行契约。
 
 ## Impact
 
@@ -99,7 +94,7 @@ P3-1 解决“Agent 能读写画布”，但网页端还缺运行时：
 - `application/settings.py`：批量窗口、心跳、保留期、并发订阅上限。
 - 测试：`test_canvas_web_runtime.py`（SSE、重连、多端、取消、权限）。
 - `docs/API.md`：运行端点、事件类型、SSE 契约。
-- 前端 OpenSpec（shortplayweb）：画布运行浮层、提案预览、检查点/撤销。
+- 前端 OpenSpec：已迁移至 `shortplayweb` `frontend-canvas-runtime-consumption`（2026-12-02）。
 - 无新迁移（复用 P1-2 表；presence 可用缓存/内存）。
 
 ## Acceptance

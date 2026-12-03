@@ -62,7 +62,7 @@
 - `GET /api/assistant/runs/{run_id}/replay?after_seq=`：返回时间线（事件 + 工具调用 + 审批 + 计划步骤 + 压缩）。
 - 回放只读，不重新执行工具。
 - 支持按类型过滤、按 step_id 聚焦。
-- 前端回放页由前端仓库实现；本变更只定义 API 与数据形状。
+- 前端回放页已迁移至 `shortplayweb` `frontend-observability-replay-consumption`（2026-12-02）；本变更只定义 API 与数据形状。
 
 ### 4. 告警
 
@@ -114,7 +114,7 @@
 - `apps/creation/assistant/views.py`、`urls.py`、`serializers.py`：指标/审计/回放/告警 API。
 - `docs/API.md`：端点与字段。
 - 测试：指标计算、审计不可变、告警去重、回放只读。
-- 前端 OpenSpec：回放页/指标看板契约。
+- 前端 OpenSpec：已迁移至 `shortplayweb` `frontend-observability-replay-consumption`（2026-12-02）。
 
 ## Acceptance
 
