@@ -81,7 +81,7 @@
 
 ### Requirement: 协议优先的供应商与模型配置
 
-系统 SHALL 区分**协议**（线协议）与**厂商**（provider 连接）：适配器 SHALL 按协议注册，SHALL NOT 为每个 OpenAI 兼容厂商新增适配器类或厂商别名。支持的协议 SHALL 至少包含 `openai_chat`、`openai_responses`、`anthropic_messages`、`openai_images`、`openai_audio_speech`、`openai_videos`，以及线协议不同的 `comfyui_workflow`、`bfl_async`、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`、`kling_async`、`hailuo_async`；`custom_openai` SHALL 作为可配置路径的 OpenAI 兼容兜底协议。
+系统 SHALL 区分**协议**（线协议）与**厂商**（provider 连接）：适配器 SHALL 按协议注册，SHALL NOT 为每个 OpenAI 兼容厂商新增适配器类或厂商别名。支持的协议 SHALL 至少包含 `openai_chat`、`openai_responses`、`anthropic_messages`、`gemini_generate`、`openai_images`、`openai_audio_speech`、`openai_videos`，以及线协议不同的 `comfyui_workflow`、`bfl_async`、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`、`kling_async`、`hailuo_async`；`custom_openai` SHALL 作为可配置路径的 OpenAI 兼容兜底协议。
 
 `AIProvider.api_protocol` SHALL 表示默认协议；`AIModel.api_protocol` SHALL 可覆盖。协议解析顺序 SHALL 为 `model.api_protocol` → `provider.api_protocol` → 兼容 `adapter_type` 别名 → 按请求能力默认。协议 SHALL 与请求能力族匹配（LLM/IMAGE/TTS/VIDEO），不匹配 SHALL 返回/抛出 `protocol_capability_mismatch`，SHALL NOT 发起调用。`adapter_type` 的既有厂商值 SHALL 继续可读可写并归一为协议（旧客户端不破坏），SHALL NOT 要求数据迁移；新增 OpenAI 兼容厂商 SHALL 只需创建 provider 与 AIModel，不得新增厂商专属别名。
 
@@ -106,6 +106,11 @@
 
 - **WHEN** 存量 provider `adapter_type="custom_openai"`、`api_protocol` 为空、`protocol_config` 为空
 - **THEN** 解析为 `custom_openai` 协议，LLM 仍调用 `/chat/completions`，与改造前一致；显式提交 `api_protocol="custom_openai"` 不触发 `protocol_conflict`
+
+#### Scenario: 旧 gemini 别名
+
+- **WHEN** 存量 provider `adapter_type="gemini"`、`api_protocol` 为空
+- **THEN** 解析为 `openai_chat`（既有的 Gemini OpenAI 兼容端点），不自动切到 `gemini_generate`；原生 Gemini 需显式配置 `api_protocol="gemini_generate"`
 
 #### Scenario: 协议与能力不匹配
 
@@ -174,29 +179,31 @@
 
 ### Requirement: 协议探测与可用模型推荐
 
-系统 SHALL 提供协议探测端点，使用户在填入 `base_url`（+ 凭证）后检测端点实际支持的协议族与可用模型，SHALL NOT 要求用户先猜 `adapter_type`：
+系统 SHALL 提供协议探测端点，使用户在填入 `base_url`（+ 凭证）后检测四种 LLM 线协议与可用模型，SHALL NOT 要求用户先猜 `adapter_type`。探测范围 SHALL 固定为 `openai_chat` / `openai_responses` / `anthropic_messages` / `gemini_generate`；SHALL NOT 探测 IMAGE/TTS/VIDEO 专用端点（这些按显式协议配置，并由既有模型发现接口拉取目录）：
 
 - `POST /api/ai-gateway/providers/{id}/probe/`：已保存 provider；admin。
 - `POST /api/ai-gateway/providers/probe/`：未保存，body `{base_url, api_key, visibility}`；仅 admin；key SHALL 只用于本次探测，SHALL NOT 入库、回显或写入日志。
 - 请求可选 `{deep: bool}`；默认 `deep=false`。
 
-探测 SHALL 按能力族检查候选端点：`GET /models`（目录）、`POST /chat/completions`（openai_chat）、`POST /responses`（openai_responses）、`POST /v1/messages`（anthropic_messages）、`POST /images/generations`（openai_images）、`POST /audio/speech`（openai_audio_speech）、`POST /videos`（openai_videos）。默认 SHALL 发送 `{}` 或最小非法请求，仅以协议特征性 400/422 校验错误判定 `compatible`；HTTP 200 表示空请求被接受（无法证明协议且可能已有副作用），SHALL 标为 `unsupported` 并提示 `deep=true`（仅 LLM）确认；SHALL NOT 发送有效生成请求、SHALL NOT 产生计费。`deep=true` SHALL 仅对 LLM 协议发 `max_tokens=1` 的最小请求验证可用性；IMAGE/TTS/VIDEO SHALL 返回 `deep_not_supported`，不得深度生成。目录为空或无法确定测试模型时，LLM 深度探测 SHALL 返回 `deep_unavailable`，SHALL NOT 猜测模型名。
+探测 SHALL 检查：`POST /chat/completions`（openai_chat，body `{}`）、`POST /responses`（openai_responses，body `{}`）、`POST /v1/messages`（anthropic_messages，body `{}` + `anthropic-version`）、`GET /v1beta/models`（gemini_generate，带 `x-goog-api-key`；200 且含 `models[]` 即 compatible），以及目录 `GET /models`、`GET /v1/models`。POST 默认 SHALL 发送 `{}` 或最小非法请求，仅以协议特征性 400/422 校验错误判定 `compatible`；POST 返回 HTTP 200 表示空请求被接受（无法证明协议且可能已有副作用），SHALL 标为 `unsupported` 并提示 `deep=true` 确认；目录 GET 的 200 且含预期 `data[]`/`models[]` SHALL 作为有效证据。SHALL NOT 发送有效生成请求、SHALL NOT 产生计费。
 
-每项结果 SHALL 包含 `family`、`protocol`、`endpoint`、`status`（`compatible` / `auth_required` / `not_found` / `unsupported` / `error`）、`http_status` 与分类 `evidence`；SHALL NOT 回显上游响应体。响应 SHALL 包含可用模型列表及每项 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`，以及 `recommendation`（如 `openai_chat+openai_audio_speech+openai_videos` / `custom_openai` / `manual`）。
+`deep=true` SHALL 仅对上述四种 LLM 协议生效，用该协议对应目录中的首个模型发 1-token 最小请求（OpenAI/Anthropic 用 `max_tokens=1`，Gemini 用 `generationConfig.maxOutputTokens=1`）验证可用性；成功才标 `usable=true`。目录为空或无法确定测试模型时 SHALL 返回 `deep_unavailable`，SHALL NOT 猜测模型名。IMAGE/TTS/VIDEO 不参与深度探测。
 
-探测 SHALL 只读：SHALL NOT 改写 provider 的 `api_protocol`/`protocol_config`、SHALL NOT 创建 AIModel、SHALL NOT 覆盖已有配置。全部标准协议不匹配时，系统 SHALL 返回 `custom_openai` 或 `manual` 建议，允许用户手动选择协议/填模型；SHALL NOT 自动创建。
+每项结果 SHALL 包含 `family`、`protocol`、`endpoint`、`status`（`compatible` / `auth_required` / `not_found` / `unsupported` / `error`）、`http_status` 与分类 `evidence`；SHALL NOT 回显上游响应体。响应 SHALL 包含可用模型列表（按 `model_name` 合并去重）及每项 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`，以及 `recommendation`（如 `openai_chat+gemini_generate` / `custom_openai` / `manual`）。
 
-探测请求 SHALL 走 `safe_request`（SSRF/重定向/DNS rebinding 防护），单项超时 ≤8s、总请求数 ≤8（目录探测在首个成功路径后短路）；错误 SHALL 分类脱敏，不记录 key 或响应体。
+探测 SHALL 只读：SHALL NOT 改写 provider 的 `api_protocol`/`protocol_config`、SHALL NOT 创建 AIModel、SHALL NOT 覆盖已有配置。四种协议均不匹配时，系统 SHALL 返回 `custom_openai` 或 `manual` 建议，允许用户手动选择协议/填模型；SHALL NOT 自动创建。
+
+探测请求 SHALL 走 `safe_request`（SSRF/重定向/DNS rebinding 防护），单项超时 ≤8s、浅探测总请求数 ≤6（3 个协议 POST + 3 个目录 GET），`deep=true` 额外最多 4 次（每种 LLM 协议 1 次）；错误 SHALL 分类脱敏，不记录 key 或响应体。
 
 #### Scenario: 混合端点探测
 
-- **WHEN** 假端点实现 `/models`、`/chat/completions`、`/audio/speech`，未实现 `/responses`
-- **THEN** 返回 openai_chat 与 openai_audio_speech 为 `compatible`（400 校验错误）、openai_responses 为 `not_found`；模型列表含对应模型与建议协议；未发送有效生成请求、无计费
+- **WHEN** 假端点实现 `/models`、`/chat/completions`、`/v1beta/models`，未实现 `/responses`
+- **THEN** openai_chat 与 gemini_generate 为 `compatible`（前者 400 校验错误、后者 200 模型目录）、openai_responses 为 `not_found`；模型列表含对应模型与建议协议；未发送有效生成请求、无计费
 
-#### Scenario: 视频协议探测
+#### Scenario: Gemini 原生协议探测
 
-- **WHEN** 假端点实现 `POST /videos` 并对 `{}` 返回缺 model/prompt 的 400
-- **THEN** openai_videos 为 `compatible`；模型建议为 VIDEO + openai_videos；不发送有效视频生成请求、不产生计费
+- **WHEN** 假端点 `GET /v1beta/models` 返回 `models[]`，每项含 `name`/`inputTokenLimit`/`outputTokenLimit`
+- **THEN** gemini_generate 为 `compatible`；模型建议为 LLM + `gemini_generate`，`limits` 取自 `inputTokenLimit`/`outputTokenLimit`；不发送 generateContent 请求
 
 #### Scenario: 认证失败分类
 
@@ -210,7 +217,7 @@
 
 #### Scenario: 全不匹配回退
 
-- **WHEN** 标准协议端点均返回 404，但 `/models` 返回 OpenAI 形状的模型列表
+- **WHEN** 四种协议端点均返回 404，但 `/models` 返回 OpenAI 形状的模型列表
 - **THEN** `recommendation="custom_openai"`；不自动创建 provider/model，等待用户显式选择/导入
 
 #### Scenario: 探测只读
@@ -218,7 +225,7 @@
 - **WHEN** 对已有 provider 执行探测
 - **THEN** provider.api_protocol/protocol_config、AIModel 均不变；仅返回探测结果
 
-#### Scenario: 深度探测仅 LLM
+#### Scenario: 深度探测目录为空
 
-- **WHEN** `deep=true` 且探测 TTS/IMAGE/VIDEO
-- **THEN** 返回 `deep_not_supported`，不发送生成请求、不产生计费
+- **WHEN** `deep=true` 且所有目录均未返回可用于该协议的模型
+- **THEN** 对应协议返回 `deep_unavailable`；不猜测模型名、不发送生成请求、不产生计费

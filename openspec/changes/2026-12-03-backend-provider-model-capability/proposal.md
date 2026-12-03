@@ -1,6 +1,6 @@
 # Proposal: 供应商模型能力分型、协议适配与生命周期（protocol-first routing, parameter contracts）
 
-> 状态：P0 已实施（12/71 任务）；P1–P5 规划中。2026-12-03 立项。
+> 状态：P0 已实施（12/73 任务）；P1–P5 规划中。2026-12-03 立项。
 > 本变更只定义后端契约与实施任务，不改业务代码；前端模型选择/批量管理界面由 `shortplayweb` 仓库按此契约另立 change。
 
 ## Why
@@ -49,11 +49,12 @@
 
 ### 5. 协议优先的适配器与 Provider 配置
 
-- 适配器按**线协议**分型，不按厂商：`openai_chat`（Chat Completions）、`openai_responses`（Responses API）、`anthropic_messages`（Anthropic Messages）、`openai_images`（Images generations）、`openai_audio_speech`（Audio speech）、`openai_videos`（Videos），以及线协议本身不同的 `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`；`custom_openai` 为**可配置路径的 OpenAI 兼容协议**，作为标准协议都不匹配时的兜底。
-- 协议与能力族绑定：`openai_chat` / `openai_responses` / `anthropic_messages` 仅用于 LLM；`openai_images` / `openai_audio_speech` / `openai_videos` 分别用于 IMAGE / TTS / VIDEO。同属“OpenAI 兼容”不等于可跨模态复用；跨族配置返回 `protocol_capability_mismatch`。
+- 适配器按**线协议**分型，不按厂商：`openai_chat`（Chat Completions）、`openai_responses`（Responses API）、`anthropic_messages`（Anthropic Messages）、`gemini_generate`（Gemini generateContent）、`openai_images`（Images generations）、`openai_audio_speech`（Audio speech）、`openai_videos`（Videos），以及线协议本身不同的 `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`；`custom_openai` 为**可配置路径的 OpenAI 兼容协议**，作为标准协议都不匹配时的兜底。
+- 协议与能力族绑定：`openai_chat` / `openai_responses` / `anthropic_messages` / `gemini_generate` 仅用于 LLM；`openai_images` / `openai_audio_speech` / `openai_videos` 分别用于 IMAGE / TTS / VIDEO。同属“OpenAI 兼容”不等于可跨模态复用；跨族配置返回 `protocol_capability_mismatch`。
+- 旧 `adapter_type="gemini"` 仍归一为 `openai_chat`（既有的 Gemini OpenAI 兼容端点行为）；原生 Gemini generateContent 需显式 `api_protocol="gemini_generate"`，不静默切换。
 - Provider 只承担连接（base_url / 凭证 / 限额 / 优先级 / 默认协议）；`AIProvider.api_protocol` 记录默认协议，`AIModel.api_protocol` 可覆盖。同一聚合 base_url 下的 LLM/TTS/图像/视频模型可分别使用不同协议。`AIProvider.protocol_config`（JSON，可空）承载 `custom_openai` 的路径覆盖（models/chat/images/audio/videos），不引入任意 wire-format 脚本。
 - 兼容：既有 `adapter_type` 的厂商别名（openai/deepseek/qwen/.../custom_openai、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）保留为**兼容别名**，旧客户端可写、解析层归一为协议；旧数据无需改写即可运行。新增 OpenAI 兼容厂商 SHALL 只需建 provider + model，不新增适配器代码。
-- 新增协议探测：保存/填写 base_url 后，可探测该端点实际支持哪些协议族（LLM/IMAGE/TTS/VIDEO）及可用模型；探测默认零计费（用 `{}`/最小非法请求，按 400/422 校验错误确认端点存在），可选对 LLM 做 1-token 深度探测；结果只作建议，不回写配置、不自动导入。
+- 新增协议探测：保存/填写 base_url 后，可探测该端点实际支持四种 LLM 协议中的哪些（`openai_chat` / `openai_responses` / `anthropic_messages` / `gemini_generate`）并拉取可用模型；探测默认零计费（用 `{}`/最小非法请求，按 400/422 校验错误确认端点存在；Gemini 以模型目录确认），可选对 LLM 做 1-token 深度探测；结果只作建议，不回写配置、不自动导入。IMAGE/TTS/VIDEO 专用协议不参与探测。
 - `build_adapter(provider, model=None)` 解析顺序：`model.api_protocol` → `provider.api_protocol` → 兼容 `adapter_type` 别名 → 按请求能力默认；协议必须与请求能力匹配，不匹配抛 `protocol_capability_mismatch`。
 - 新增 `openai_responses` 协议适配器：generate / chat / tools / usage 映射；流式可后置。用于 OpenAI Responses 及兼容端点，不再为每个厂商新增适配器类。
 - provider 连通性测试支持 `model_id`；未指定时只选与 `provider_type` 匹配的模型，避免再次命中错误类型/遗留模型；响应回显实际协议与模型。
@@ -77,10 +78,11 @@
 ### 8. 协议探测与可用模型拉取
 
 - 新增 `POST /api/ai-gateway/providers/{id}/probe/`（已保存 provider）与 `POST /api/ai-gateway/providers/probe/`（未保存：`{base_url, api_key, visibility}`，仅 admin，key 只用于本次探测、不落库、不回显）。填入 base_url 后即可检测，不要求先猜协议。
-- 探测按能力族逐项检查端点是否存在：`GET /models`（目录）、`POST /chat/completions`（openai_chat）、`POST /responses`（openai_responses）、`POST /v1/messages`（anthropic_messages）、`POST /images/generations`（openai_images）、`POST /audio/speech`（openai_audio_speech）、`POST /videos`（openai_videos）。默认发送 `{}`/最小非法请求，按 400/422 的协议特征错误确认端点存在，**零生成、零计费**；可选 `deep=true` 仅对 LLM 发 1-token 请求验证真实可用。
-- 每项返回 `status`（`compatible` / `auth_required` / `not_found` / `unsupported` / `error`）、`http_status`、`endpoint`、`evidence`（分类文案，不回显响应体）；同时返回可用模型列表与每项的 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`。
-- 探测结果只作建议：不自动写 `api_protocol`、不自动导入模型；前端据此预选并走既有显式导入。若所有标准协议均不匹配，前端可引导选择 `custom_openai`（可配置路径）或手动填模型；任意 wire-format 的脚本化协议不在本变更。
-- 安全：探测走 `safe_request`（SSRF/重定向/DNS rebinding 防护），每项超时 8s、总请求数 ≤8（目录路径成功即短路）；不记录 key 与响应体；custom 用户探测仍受 admin 权限限制（相邻缺口另立 change）。
+- 探测范围固定为四种 LLM 线协议：`openai_chat`（`POST /chat/completions`）、`openai_responses`（`POST /responses`）、`anthropic_messages`（`POST /v1/messages`）、`gemini_generate`（`GET /v1beta/models` 返回 `models[]` 即证明 Gemini 协议可用）。默认发送 `{}`/最小非法请求，按协议特征性 400/422 确认端点存在，**零生成、零计费**；可选 `deep=true` 仅对 LLM 用目录中模型发 1-token 请求验证真实可用。IMAGE/TTS/VIDEO 专用端点不在探测范围，仍按显式协议配置，并由既有模型发现接口拉取目录。
+- 目录拉取：`GET /models`（OpenAI 兼容）、`GET /v1/models`（Anthropic）、`GET /v1beta/models`（Gemini）；结果按 `model_name` 合并去重，并给每项 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`。
+- 每项返回 `status`（`compatible` / `auth_required` / `not_found` / `unsupported` / `error`）、`http_status`、`endpoint`、`evidence`（分类文案，不回显响应体）。
+- 探测结果只作建议：不自动写 `api_protocol`、不自动导入模型；前端据此预选并走既有显式导入。若四种标准协议均不匹配，前端可引导选择 `custom_openai`（可配置路径）或手动填模型；任意 wire-format 的脚本化协议不在本变更。
+- 安全：探测走 `safe_request`（SSRF/重定向/DNS rebinding 防护），每项超时 8s、浅探测总请求数 ≤6（3 个协议 POST + 3 个目录 GET），`deep=true` 额外最多 4 次（每协议 1 次）；不记录 key 与响应体；custom 用户探测仍受 admin 权限限制（相邻缺口另立 change）。
 
 ## Non-goals
 
@@ -88,7 +90,7 @@
 - 不按模型名自动推断模态并作为权威结果；名称只作为低置信度建议，必须用户确认。
 - 不删除 `AIProvider.provider_type`；保留兼容与展示。
 - 不再按厂商扩展适配器别名；兼容别名保留但不得新增，新厂商不得新增厂商专属类。真正的专有协议除外（如 Kling/Hailuo 异步任务），按协议命名。
-- 探测 SHALL NOT 自动改写 provider/model 配置，SHALL NOT 发送有效生成请求（默认零计费）；`deep=true` 仅限 LLM 1-token 探测。
+- 探测 SHALL NOT 自动改写 provider/model 配置，SHALL NOT 发送有效生成请求（默认零计费）；`deep=true` 仅限 LLM 1-token 探测。协议探测仅覆盖四种 LLM 协议，不探测 IMAGE/TTS/VIDEO 专用端点。
 - 不实现任意 wire-format 的用户脚本/DSL；`custom_openai` 只允许覆盖路径与少量头部，线格式仍须 OpenAI 兼容。完全专有协议需代码实现（另立 change）。
 - 不实现前端界面；不处理自定义供应商 owner 自助发现/测试的权限扩展（见“相邻缺口”）。
 
@@ -100,13 +102,13 @@
 
 - MODIFIED `ai-gateway/routing-failover`：能力优先的三层路由与 A+B 降级链。
 - MODIFIED `ai-gateway/provider-management`：AIModel 类型校验/生命周期；模型发现与导入的类型契约；模型参数契约；协议探测与可用模型推荐。
-- MODIFIED `ai-gateway/adapters`：协议注册表（不按厂商分型）、`custom_openai` 路径覆盖、OpenAI Responses 协议、运行时参数协商与音频容器归一。
+- MODIFIED `ai-gateway/adapters`：协议注册表（不按厂商分型）、`custom_openai` 路径覆盖、OpenAI Responses/Videos 与 Gemini generateContent 协议、运行时参数协商与音频容器归一。
 - MODIFIED `data-model/ai-config`：AIProvider/AIModel 的 `api_protocol`、AIModel 实体字段与约束、A+B 解析、AgentConfig 写入类型校验。
 
 ## Impact
 
 - `apps/ai_gateway/models.py`：`AIProvider.api_protocol`、`AIProvider.protocol_config`、`AIModel.api_protocol`、唯一约束；新迁移。
-- `apps/ai_gateway/adapters.py`：协议注册表 / 别名解析 / `custom_openai` 路径覆盖 / OpenAI Responses/Videos 适配器 / TTS 协商模式拼包 / PCM→WAV。
+- `apps/ai_gateway/adapters.py`：协议注册表 / 别名解析 / `custom_openai` 路径覆盖 / OpenAI Responses/Videos 与 Gemini generateContent 适配器 / TTS 协商模式拼包 / PCM→WAV。
 - `apps/ai_gateway/probe.py`（新）：协议探测（候选端点、零计费证据判定、模型目录合并、超时/请求数上限）。
 - `apps/ai_gateway/parameters.py`（新）：参数契约解析、校验、协商与警告码。
 - `apps/ai_gateway/model_catalog.py`：协议优先的发现选择、LLM/TTS 参数映射、静态目录。
@@ -140,7 +142,7 @@
 - LLM 模型声明 `supported_parameters` 不含 temperature 时，调用体不含 temperature；含 tools 时 `supports_tools=true` 且既有工具链不受影响。
 - 无 `parameters` 的自定义供应商调用体与现状逐字节一致（回归断言）。
 - 管理员写入非法 `parameters` 或非法协议返回 400；协议与请求能力不匹配返回 `protocol_capability_mismatch`。
-- 填入 base_url 即可探测：假端点同时实现 `/models` + `/chat/completions` + `/audio/speech` + `/videos`，探测返回对应协议 `compatible` 与模型列表；未实现 `/responses` 返回 `not_found`；401 返回 `auth_required`；探测不发有效生成请求、不产生计费。
+- 填入 base_url 即可探测：假端点同时实现 `/models` + `/chat/completions` + `/v1beta/models`，探测返回 openai_chat 与 gemini_generate 为 `compatible` 并带模型列表；未实现 `/responses` 返回 `not_found`；401 返回 `auth_required`；探测不发有效生成请求、不产生计费。
 - 全不匹配时返回 `custom_openai` 建议或空列表，允许手动填模型；不自动写配置、不自动导入。
 - 导入请求支持每项 `api_protocol`，同一 provider 下可将 LLM 模型标 `openai_chat`、TTS 模型标 `openai_audio_speech`；类型/协议族不匹配 400。
 - `quality_gate --runtime` 0 error；`openspec validate --all --strict` 通过；全量测试记录在 tasks。

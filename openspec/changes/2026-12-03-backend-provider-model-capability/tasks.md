@@ -30,6 +30,7 @@
 - [ ] 2.6 已存在 `(provider, model_name)` 跳过；类型或协议不同返回 `conflicts`，不静默改；`imported/skipped/failed/conflicts` 与实际一致
 - [ ] 2.7 测试：混合模态/混合协议 catalog、显式导入、缺选择 400、legacy 警告、类型/协议冲突、幂等、计数
 - [ ] 2.8 `docs/API.md` 更新发现/导入响应与错误码
+- [ ] 2.9 `model_catalog.py` 新增 Gemini 目录：`GET /v1beta/models`，`models[].name` 去 `models/` 前缀，`inputTokenLimit/outputTokenLimit` → `limits`；`suggested_model_type=LLM`、`suggested_protocol=gemini_generate`；`supportedGenerationMethods` 缺 `generateContent` 时跳过
 
 ## 3. 生命周期（P2）
 
@@ -44,15 +45,16 @@
 
 ## 4. 协议优先的适配器与 provider 测试（P3）
 
-- [ ] 4.1 协议注册表：`PROTOCOLS`（openai_chat / openai_responses / anthropic_messages / openai_images / openai_audio_speech / openai_videos / comfyui_workflow / bfl_async / azure_speech / cosyvoice_http / edge_speech / minimax_t2a / kling_async / hailuo_async）+ `PROTOCOL_ALIASES`（旧 `adapter_type` 厂商名 → 协议）；删除“新增厂商即新增别名”的路径
+- [ ] 4.1 协议注册表：`PROTOCOLS`（openai_chat / openai_responses / anthropic_messages / gemini_generate / openai_images / openai_audio_speech / openai_videos / comfyui_workflow / bfl_async / azure_speech / cosyvoice_http / edge_speech / minimax_t2a / kling_async / hailuo_async）+ `PROTOCOL_ALIASES`（旧 `adapter_type` 厂商名 → 协议；`gemini` 保持 `openai_chat`）；删除“新增厂商即新增别名”的路径
 - [ ] 4.2 `build_adapter(provider, model=None)`：解析顺序 `model.api_protocol` → `provider.api_protocol` → 旧 `adapter_type` 别名 → 按请求能力默认；协议与请求能力不匹配抛 `protocol_capability_mismatch`
 - [ ] 4.3 `AIGateway._try_provider` 传 `model` 给 `adapter_factory`；兼容只接受单参的测试 fake（必要时适配层）
 - [ ] 4.4 `provider_test` 接受 `model_id`；未指定时只选 `model_type=provider.provider_type` 的 active 模型；响应回显 `model_id/model_name/model_type/api_protocol`；无匹配返回 `no_model_for_provider_type`
 - [ ] 4.5 新增 `OpenAIResponsesLLMAdapter`：generate（input/instructions/max_output_tokens/text.format/output_text/usage）、chat+tools（content-block ↔ function_call/function_call_output）、错误 envelope；流式可后置
 - [ ] 4.6 序列化器/视图：`api_protocol` 可写；`adapter_type` 可写但归一为 `api_protocol`（弃用提示），读取回显两者；两者冲突返回 400 `protocol_conflict`；`supported_adapters` 端点增加协议分组
-- [ ] 4.7 测试：同一 `openai_chat` 服务多个厂商零新增代码；聚合 provider 同 base_url 下 LLM/TTS/IMAGE/VIDEO 走不同协议；旧别名归一；非法/不匹配协议报错；Responses/Videos fake 端点
+- [ ] 4.7 测试：同一 `openai_chat` 服务多个厂商零新增代码；聚合 provider 同 base_url 下 LLM/TTS/IMAGE/VIDEO 走不同协议；旧别名归一（含 gemini→openai_chat）；非法/不匹配协议报错；Responses/Videos/Gemini fake 端点
 - [ ] 4.8 用混合模态 fake 端点做纵向 smoke：发现 → 显式导入 → 配方引用 → 调用断言协议正确
 - [ ] 4.9 新增 `OpenAIVideosAdapter`：创建 `POST /videos`（duration→seconds、aspect_ratio→size、last_frame_image→input_reference）、轮询 `GET /videos/{id}`、下载 `/videos/{id}/content`；异步失败/超时分类；未声明参数不猜；真实上游（OpenAI Videos 兼容端点）列入待验证项（owner/环境/截止）
+- [ ] 4.10 新增 `GeminiGenerateAdapter`：`POST /v1beta/models/{model}:generateContent`（contents/systemInstruction/generationConfig/functionDeclarations，`x-goog-api-key` 头）；解析 candidates parts/functionCall/usageMetadata/finishReason；路径去重；真实上游列入待验证项
 
 ## 5. 迁移、兼容与文档（P2/P3）
 
@@ -104,13 +106,13 @@
 
 ## 9. 协议探测与可用模型推荐（P5）
 
-- [ ] 9.1 新增 `apps/ai_gateway/probe.py`：按能力族定义候选端点矩阵（`/models`、`/chat/completions`、`/responses`、`/v1/messages`、`/images/generations`、`/audio/speech`、`/videos`）；输出 `family/protocol/endpoint/status/http_status/evidence`，状态分类 `compatible/auth_required/not_found/unsupported/error`，不回显上游响应体
-- [ ] 9.2 零计费探测：默认发送 `{}` 或最小非法请求，按协议特征性 400/422（或 200）判定 `compatible`；`deep=true` 仅对 LLM 发 `max_tokens=1` 最小请求，IMAGE/TTS/VIDEO 返回 `deep_not_supported`；全程不发送有效生成请求、不写 CostRecord
-- [ ] 9.3 端点接线：`POST /api/ai-gateway/providers/{id}/probe/`（已保存）与 `POST /api/ai-gateway/providers/probe/`（未保存 `{base_url, api_key, visibility}`，仅 admin）；未保存 key 只用于本次探测，不入库、不回显、不写日志；走 `safe_request`（SSRF/重定向/DNS rebinding），单项超时 ≤8s、总请求数 ≤8（目录成功即短路）、总时长 ≤20s
-- [ ] 9.4 探测结果合并模型目录：复用发现映射输出每项 `suggested_model_type/suggested_protocol/model_type_source/confidence`；生成 `recommendation`（如 `openai_chat+openai_audio_speech` / `custom_openai` / `manual`）；全部标准协议不匹配时引导 `custom_openai` 或手工填模型
+- [ ] 9.1 新增 `apps/ai_gateway/probe.py`：固定四种 LLM 协议探测（`/chat/completions`、`/responses`、`/v1/messages`、`/v1beta/models`）+ 三个目录（`/models`、`/v1/models`、`/v1beta/models`）；输出 `family/protocol/endpoint/status/http_status/evidence`，状态分类 `compatible/auth_required/not_found/unsupported/error`，不回显上游响应体；不探测 IMAGE/TTS/VIDEO 专用端点
+- [ ] 9.2 零计费探测：POST 协议默认发送 `{}`/最小非法请求，按特征性 400/422 判 `compatible`；Gemini 以 `GET /v1beta/models` 200 + `models[]` 判定；POST 200 标 `unsupported`；`deep=true` 仅四种 LLM，按协议目录首个模型发 1-token（Gemini `maxOutputTokens=1`），目录为空返回 `deep_unavailable`；全程不发送有效生成请求、不写 CostRecord
+- [ ] 9.3 端点接线：`POST /api/ai-gateway/providers/{id}/probe/`（已保存）与 `POST /api/ai-gateway/providers/probe/`（未保存 `{base_url, api_key, visibility}`，仅 admin）；未保存 key 只用于本次探测，不入库、不回显、不写日志；走 `safe_request`（SSRF/重定向/DNS rebinding），单项超时 ≤8s、浅探测总请求数 ≤6、deep 额外最多 4 次、总时长 ≤20s
+- [ ] 9.4 探测结果合并模型目录：三个目录按 `model_name` 去重；Gemini 建议 LLM+`gemini_generate`、Anthropic 建议 LLM+`anthropic_messages`、OpenAI 兼容按名称/元数据给 `openai_chat`；生成 `recommendation`（如 `openai_chat+gemini_generate` / `custom_openai` / `manual`）；全部不匹配时引导 `custom_openai` 或手工填模型
 - [ ] 9.5 只读保证：探测不改写 `api_protocol/protocol_config`，不创建/修改 AIProvider 与 AIModel，不覆盖已有配置；`custom_openai` 路径覆盖仍经 `protocol_config` 校验规则
-- [ ] 9.6 测试（`test_protocol_probe.py`）：混合端点 fake（/models + /chat/completions + /audio/speech + /videos，/responses 未实现）；401 → `auth_required`；全 404 → `custom_openai`；未保存探测不入库且响应/日志无 key；探测后 provider/model 不变；deep 限制；请求数/超时上限；不产生 CostRecord
-- [ ] 9.7 `docs/API.md`：探测端点、状态语义、零计费与 deep 限制、安全边界；真实上游探测列入待验证项（owner/环境/截止）
+- [ ] 9.6 测试（`test_protocol_probe.py`）：混合端点 fake（/models + /chat/completions + /v1beta/models，/responses 未实现）；Gemini 目录 200 → compatible；401 → `auth_required`；全 404 → `custom_openai`；未保存探测不入库且响应/日志无 key；探测后 provider/model 不变；deep 目录为空 → `deep_unavailable`；请求数/超时上限；不产生 CostRecord
+- [ ] 9.7 `docs/API.md`：探测端点、四种协议、状态语义、零计费与 deep 限制、安全边界；真实上游（OpenAI/Anthropic/Gemini）探测列入待验证项（owner/环境/截止）
 
 ## 依赖与协调
 

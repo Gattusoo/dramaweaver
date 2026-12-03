@@ -4,7 +4,7 @@
 
 系统 SHALL 以**线协议**为适配器注册键，SHALL NOT 以厂商名为注册键。协议注册表 SHALL 至少包含：
 
-- LLM：`openai_chat`（OpenAI Chat Completions 兼容）、`openai_responses`（OpenAI Responses 兼容）、`anthropic_messages`（Anthropic Messages 兼容）。
+- LLM：`openai_chat`（OpenAI Chat Completions 兼容）、`openai_responses`（OpenAI Responses 兼容）、`anthropic_messages`（Anthropic Messages 兼容）、`gemini_generate`（Gemini generateContent 兼容）。
 - IMAGE：`openai_images`（OpenAI Images generations 兼容）、`comfyui_workflow`、`bfl_async`。
 - TTS：`openai_audio_speech`（OpenAI Audio Speech 兼容）、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`。
 - VIDEO：`openai_videos`（OpenAI Videos 兼容）、`kling_async`、`hailuo_async`。
@@ -26,6 +26,11 @@
 
 - **WHEN** provider.adapter_type="seedream"、api_protocol 为空，请求 IMAGE
 - **THEN** 解析为 `openai_images`，调用行为与现状一致
+
+#### Scenario: 旧 gemini 别名不切原生协议
+
+- **WHEN** provider.adapter_type="gemini"、api_protocol 为空
+- **THEN** 解析为 `openai_chat`（既有 OpenAI 兼容端点）；只有显式 `api_protocol="gemini_generate"` 才使用原生 Gemini generateContent
 
 #### Scenario: 协议与请求能力不匹配
 
@@ -84,6 +89,30 @@
 
 - **WHEN** 参数含 `max_tokens=4096`、`response_format={"type":"json_object"}`
 - **THEN** 请求体使用 `max_output_tokens=4096` 与 `text.format`，不发送 `max_tokens`/`response_format` 原始键
+
+#### Scenario: 错误 envelope
+
+- **WHEN** 端点返回 HTTP 200 且 body 为 `{"error": {...}}`
+- **THEN** 抛出业务错误，不返回空文本
+
+### Requirement: Gemini generateContent 协议适配
+
+系统 SHALL 提供 `gemini_generate` 协议适配器，实现 `LLMAdapter` 的 `generate` 与 `chat`。请求 SHALL 映射为 Gemini API：`POST /v1beta/models/{model}:generateContent`（`base_url` 已含 `/v1beta` 时去重，不重复拼接）；内部消息转 `contents`（role `user`/`model` + `parts`），system 转 `systemInstruction`，`max_tokens`→`generationConfig.maxOutputTokens`、`top_p`→`generationConfig.topP`、`response_format={"type":"json_object"}`→`generationConfig.responseMimeType="application/json"`，工具转 `tools[].functionDeclarations`。API Key SHALL 通过 `x-goog-api-key` 头传递，SHALL NOT 放入 URL 查询串。响应 SHALL 拼接 `candidates[].content.parts[].text`；`functionCall` 转内部 `tool_use`；`finishReason=MAX_TOKENS` 映射 `stop_reason=max_tokens`；`usageMetadata.promptTokenCount/candidatesTokenCount` 映射统一 usage；HTTP 200 且 body 含 `error` 时 SHALL 抛业务错误。
+
+#### Scenario: 单轮生成
+
+- **WHEN** 调用生成剧本大纲，模型 api_protocol="gemini_generate"
+- **THEN** 请求为 `/v1beta/models/{model}:generateContent` 格式（`contents` + `systemInstruction` + `generationConfig`），响应文本与 usage 正确映射为 `{text, usage, model}`
+
+#### Scenario: 工具调用
+
+- **WHEN** 创作助手以 `chat` 传入工具并收到 `functionCall` part
+- **THEN** 返回内部 `content_blocks` 含 `tool_use`，`stop_reason=tool_use`；工具结果以下一轮 `functionResponse` part 回传
+
+#### Scenario: 规范名映射
+
+- **WHEN** 参数含 `max_tokens=4096`、`top_p=0.9`、`response_format={"type":"json_object"}`
+- **THEN** 请求体使用 `generationConfig.maxOutputTokens=4096`、`generationConfig.topP=0.9`、`generationConfig.responseMimeType="application/json"`，不发送原始规范键
 
 #### Scenario: 错误 envelope
 
