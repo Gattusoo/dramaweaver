@@ -30,6 +30,18 @@
 - **健康检查**（worker 运行中）：Stage C2 的健康端点报告 worker 心跳/队列深度/FFmpeg 可用性。
 - 冒烟验证：`python manage.py run_local_worker --once`（处理完当前可领取任务后退出）。
 
+#### 创作者 MVP 首次运行（五步向导）
+
+1. **模型与凭证**：在 AI 供应商/模型管理中配置 LLM（必填，剧本/分镜）、IMAGE（素材）；TTS（配音）可选。自定义供应商还需为属主配置可用凭证。平台内置供应商默认可用。
+2. **声线目录（可选）**：平台管理员创建 `VoiceProfile`（性别、供应商、voice_id）。`cast` 默认取“同性别且 id 最小”的声线；`gender_hint=UNKNOWN` 不自动匹配，需在角色上手动选择。没声线只告警，不阻塞流程；声线目录对创作者只读开放，写仍限管理员。
+3. **建剧**：`POST /api/plays/` 携带 `creator_flow=true`（可选 `agent_config_id`）→ 自动创建 Episode 1、`auto_advance=false`、`audit_mode=NONE`。前端直接 `GET /api/plays/{id}/flow/` 展示五步与缺失项，无需先补分集。
+4. **剧本入口**：创意路径 `POST .../flow/script/run/` 先生成大纲再生成剧本；已有剧本 `POST .../flow/script/import/` 直接解析并跳过大纲。`flow.script` 的 `next_action` 为 `generate_outline` / `generate_script` / `rerun` / `none`。
+5. **逐步运行**：`POST /api/plays/{id}/flow/{step}/run/`；`blockers[].code` 直接驱动补配置引导（如 `no_llm_model` / `no_image_model`）；TTS 相关（`no_voice` / `no_tts_model` / `unassigned_dialogue` / `missing_audio`）只出现在 `warnings`。缺图片/字幕时 `compose` 返回 `400 compose_incomplete` 并附清单；缺配音只告警并静音合成。
+6. **TTS 可选**：`gen_params.tts_enabled` 缺省 `true`。关闭后 `assets` 不派发 TTS，字幕按对白长度估算，`compose` 输出带字幕的静音视频；开启时只为已分配有效声线的对白镜头派发 TTS。原生音频（视频模型自带声音）目前按“无 TTS”处理。
+7. **BGM 可选**：素材库无公开 BGM 时 `warnings` 含 `no_bgm`，不阻塞 assets/compose；需要 BGM 时先导入 `AssetLibrary(asset_type=BGM, is_public=true)`。
+8. **本地 worker**：每个 `run` 只入队 TaskRecord，需终端 2 的 `run_local_worker` 领取执行；页面轮询 `GET flow` 即可看到 `running/done/failed/stale`。`auto_advance=false` 不会因产物就绪自动进入下一步，也不会产生审核暂停。
+9. **已知限制**：角色定妆图依赖图像模型与参考图能力（P1）；真实模型/FFmpeg/worker kill 场景仍需按 `docs/harness/verification-ledger.md` 在真实环境验收（创建者五步相关项当前均为“未验证/模拟验证”）。
+
 ## 2. 配置来源
 
 优先级（高 → 低）：

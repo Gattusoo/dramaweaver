@@ -130,6 +130,20 @@
 - **影响**：HX-024、HX-025；`2026-11-29-backend-harness-plan-ir`（P1-3b）。
 - **后续**：补 `*_must_be_solo`、`submit_plan` 批准/拒绝 tool_result、1..8 与 title/description 兼容测试。
 
+### D-019 保留 TTS 为创作必需，视频原生音频暂作后续可选能力
+
+- **决策**：创作者五步流程中，对白镜头的 `TTS_GEN` 仍为必需步骤（`require_voice=true`）；视频供应商原生音频暂不替代 TTS。原生音频（Kling v3/v3 Omni、Seedance 2.5、MiniMax H3 V2、Wan 2.7 已支持；CogVideoX-3 可选音效；Hailuo 2.3 旧接口无声）只作为后续适配器能力评估，另立 change；未确认音频能力的平台（Vidu、PixVerse、腾讯混元）不写适配器。
+- **理由**：2026-12-02 国内平台官方文档调研结论：较新视频 API 并非“只出画面”，但原生音频无法同时满足 ①中文台词逐字可控、②跨镜头/跨集角色音色一致、③字幕所需的逐句时间戳（当前 `SUBTITLE_GEN` 依赖 TTS 音频时长）、④全部供应商/模型档位覆盖（旧接口与默认档位无声）。移除 TTS 会改动字幕/合成/计费多条已验收链路，收益未证实。
+- **影响**：`2026-12-01-creator-mvp-flow` 4.1/4.2；`input_summary.require_voice`；`docs/harness/verification-ledger.md`（真实供应商调用未验证）。
+- **后续**：如需原生音频，另立 change，契约覆盖 `native_audio` 能力位、无 TTS 时字幕时间戳来源（供应商时间戳/ASR/估算）、计费与成本估算；上线前以真实样本验证中文对白准确率与音色一致性（当前未验证）。
+
+### D-020 TTS 改为可选能力（取代 D-019 的“必需”结论）
+
+- **决策**：`Play.gen_params["tts_enabled"]`（缺省 `true`）控制 TTS。关闭时不派发 TTS，字幕按对白长度估算时长，合成输出带字幕的静音视频；开启时只为“对白非空 + 绑定角色 + `VoiceProfile.voice_id` 非空”的镜头派发 TTS。缺声线、未绑定角色、缺 TTS 模型/凭证只进 `warnings`，不再阻塞 `cast`/`assets`/`compose`；已派发的 TTS 失败仍使 `assets` 为 `failed` 可重试。
+- **理由**：用户 2026-12-02 决策“TTS 非必需、可选择性使用”。原生音频、静音 + 字幕都是合法成片形态，TTS 不应成为完成流程的前置；保留 TTS 作为可选能力，避免移除已验收链路。
+- **影响**：`2026-12-01-creator-mvp-flow` 的 `creation/creator-flow`、`production/script-draft` spec，design D16；`apps/creation/pipeline/dispatcher.py`（开关定义 + legacy 派发）、`creator_flow.py`、`batch_generate.py`、`redo.py`、`assistant/proposals.py`、`tasks.py`（`generate_tts` 安全网 + `_compose` 不消费历史 AUDIO）、`distribution/subtitles.py`，以及 assistant 成本/任务预估；`docs/API.md`、`docs/DEPLOY.md`；D-019 的“必需”结论不再适用。
+- **后续**：真实 TTS/原生音频调用仍未验证；如果接入原生音频供应商，另立 change（R-016“完全移除 TTS”仍暂缓）。
+
 ---
 
 ## 拒绝/暂缓清单
@@ -151,6 +165,7 @@
 | R-013 | 用 Markdown 计划文件替代结构化 PlanIR | 不采纳 | 无法做审批哈希、步骤绑定、journal 折叠 | 需要人读文件工作流时 |
 | R-014 | 在聊天提问中收集 `secret`/凭据 | 不采纳 | 凭据走 credentials 能力；聊天答案落库/事件有泄露面 | 有专用加密输入通道时 |
 | R-015 | 运行中重建 system prompt 注入最新计划进度 | 不采纳 | 与 RunSpec/上下文冻结冲突；计划应作为会话产物 | 引入动态 prompt 协议时 |
+| R-016 | 移除 TTS，全部依赖视频模型原生音频 | 暂缓 | 原生对白逐字可控性、跨镜音色一致性、逐句时间戳与全供应商覆盖均未达标；字幕/合成/计费链路已按 TTS 验收 | 原生音频在中文对白真实样本评测中通过，且覆盖全部在售模型档位并提供逐句时间戳 |
 
 ---
 
@@ -179,3 +194,5 @@
 - **v0.2（2026-11-29）**：D-009 将 P0-2 并入 P1-2；HX-006 改由 P1-2 第一阶段落地。
 - **v0.3（2026-11-30）**：P1-2 第二阶段实施；新增 D-010（journal/恢复/幂等边界）与运维文档 `run-journal-operations.md`。
 - **v0.4（2026-12-01）**：P1-3 阻塞项定向调研；新增 HX-019 ~ HX-026、D-011 ~ D-018、R-009 ~ R-015；P1-3 三件套更新为 0/83。
+- **v0.5（2026-12-02）**：视频 API 原生音频调研；新增 D-019（保留 TTS，原生音频暂作后续可选能力）与 R-016；调研来源为国内平台官方文档，真实调用未验证。
+- **v0.6（2026-12-02）**：用户拍板 TTS 可选；新增 D-020（`tts_enabled` 开关、缺省开、缺声线/模型不阻塞、静音合成），取代 D-019 的“必需”结论。

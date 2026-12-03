@@ -189,7 +189,47 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 平台管理员不因全局标记获得业务接口访问权（跨剧查看走 `/api/admin/plays/{id}/review/` 审核通道）。
 
 **Play 字段**：`id, title, synopsis, genre, total_episodes, status, audit_mode, redo_granularity, consistency_mode, gen_params, agent_config, agent_config_id, created_by, members[], thumbnail_url, episodes[], characters[], created_at, updated_at`
+创建请求另接受只写字段 `creator_flow`（默认 `false`，不落模型）：为 `true` 时默认 `total_episodes=1`、`audit_mode=NONE`、`gen_params.auto_advance=false`，并在同一事务创建 Episode 1；显式传入的集数/审核模式/参数优先。旧客户端不传该字段时行为不变。该字段仅创建时可用，更新请求携带时返回 `400`。
 `members` 为只读回显：`[{ "user", "username", "role": "owner|editor|viewer" }]`（active 成员，含属主行）。
+
+### 创作者五步流程（creator-mvp-flow）
+
+创作者项目可只走 `script → cast → storyboard → assets → compose` 五步，每步由用户显式运行；流程状态不新增表，由 `Asset` / `TaskRecord` / `Scene` / `Shot` 投影。`creator_flow=true` 时 `gen_params.auto_advance=false`：下游 `Asset READY` 只推进 Play/Episode 状态，不自动派发任务、不产生 `PAUSED_AT_*`；历史项目缺少该字段仍按 `true` 全自动。
+
+| 端点 | 权限 | 说明 |
+|---|---|---|
+| `GET /api/plays/{id}/flow/?episode=<id>` | view | 返回五步投影。缺省第一集；无分集/分集不属于该剧 → `400 reason=no_episode`。响应 `{ play, episode, episode_detail, auto_advance, tts_enabled, steps[] }`；每个 step 含 `id/status/stale/ready/blockers[]/warnings[]/next_action/artifacts/estimate` |
+| `POST /api/plays/{id}/flow/{step}/run/` | edit | 幂等派发当前步骤缺失子任务；`force` 仅对 failed/stale 生效；`confirm_remove` 仅对 script 生效。无任务 `200 noop=true`，有派发 `202 dispatched[]`；运行中 `409 active_task`；前置不满足 `400 flow_blocked`；合成素材不完整 `400 compose_incomplete`；冻结 `403` 业务码 `4003` |
+| `POST /api/plays/{id}/flow/script/import/` | edit | `{ text, episode?, confirm_remove? }` → `201`。确定性解析中文剧本为 `ScriptDraft`，保留 `metadata.text` 原文；空文本/超长 `400 invalid_script`；场景任务运行中 `409 active_task`；删除已有 Shot/Asset 的场景未确认 `409 scene_removal_conflict` |
+| `GET /api/plays/{id}/flow/script/draft/` | view | 当前 READY 剧本 `{ asset_id, version, text, draft, invalid }`；无剧本 `404 no_script` |
+| `PUT /api/plays/{id}/flow/script/draft/` | edit | `{ expected_version, draft, confirm_remove? }` → `200` 新版本；缺字段/字段类型错误 `400 invalid_draft`；版本不一致 `409 version_conflict`；校验失败 `400 invalid_script`；旧版本 `SUPERSEDED`，下游步骤投影 `stale=true` 但不删除镜头/素材 |
+
+`step` ∈ `script | cast | storyboard | assets | compose`；未知步骤 `400 step_unknown`。`status` 优先级：必需任务运行中 `running` → 必需任务 FAILED 且无在跑 `failed` → 完成条件满足 `done` → 配置/前置缺失 `locked` → `ready`。`CHARACTER_REF` / `BGM_SELECT` 为可选任务，失败只进 `warnings`（`reference_not_supported` / `no_bgm`），不使步骤 failed/running。
+
+**TTS 可选**：`gen_params.tts_enabled`（缺省 `true`）控制配音。关闭时不创建 `TTS_GEN`，`assets` 只要求图片与字幕，`compose` 输出带字幕的静音视频；开启时只为“对白非空、已绑定角色且角色 `VoiceProfile.voice_id` 非空”的镜头派发 `TTS_GEN`。缺声线（`no_voice`）、未绑定角色（`unassigned_dialogue`）、缺 TTS 模型/凭证（`no_tts_model`）、缺配音（`missing_audio`）与失败的配音（`tts_failed`）都只进 `warnings`，不阻塞 `cast`/`assets`/`compose`。已派发且仍应配音的 TTS 任务 FAILED 时 `assets` 为 `failed`，`run` 可重试；关闭 TTS 或清空声线后历史失败不再计入。
+
+**统一错误信封**：流程业务错误沿用 `{code,msg,data}`，`reason` 与 `blockers` 提升到信封顶层。稳定 reason 至少包括：`no_episode`、`step_unknown`、`flow_blocked`、`compose_incomplete`、`active_task`、`version_conflict`、`scene_removal_conflict`、`invalid_script`、`play_frozen`、`insufficient_points`、`daily_render_exhausted`、`quota_exceeded`。`blockers` 元素为 `{code,message,refs?}`；常见 blocker：`no_llm_model`、`no_image_model`、`no_credential`、`no_script`、`no_characters`、`invalid_draft`、`no_shots`、`missing_image`、`missing_subtitle`、`upstream_stale`、`frozen`；TTS 相关 `no_tts_model`、`no_voice`、`unassigned_dialogue`、`missing_audio`、`tts_failed` 只出现在 `warnings`。
+
+**ScriptDraft**（存 `Asset(EPISODE_SCRIPT).metadata.script_draft`）：
+
+```json
+{
+  "schema_version": 1,
+  "source": "generated|imported",
+  "characters": [{"key": "c1", "name": "林晚", "role": "PROTAGONIST|SUPPORTING|ANTAGONIST",
+                  "description": "...", "appearance_prompt": "...", "gender_hint": "MALE|FEMALE|UNKNOWN"}],
+  "scenes": [{"scene_number": 1, "location": "...", "time_of_day": "DAY|NIGHT|DUSK|DAWN",
+              "description": "...", "mood": "...",
+              "beats": [{"type": "dialogue", "character_key": "c1", "dialogue": "..."},
+                        {"type": "action", "action": "..."}]}]
+}
+```
+
+- 生成路径要求 `characters` 非空；导入路径允许空（cast 返回 `no_characters`，可经 `CharacterViewSet` 手动补角色）。
+- 导入解析识别 `第1场 夜 办公室`、`场景 1`、`1.` 等标题与 `角色：台词` 行；无法切分时退化为单场景 + 全文，不调用 LLM 改写对白。
+- `cast` 按规范化姓名幂等 upsert；默认声线顺序为“角色已有 → 同性别且 id 最小的 VoiceProfile”，`UNKNOWN` 不自动匹配。缺声线只告警，不阻塞步骤。`GET /api/voice-profiles/` 对已认证用户只读开放，写仍限平台管理员。
+- `assets` 步骤要求全镜 IMAGE 与 zh-CN 字幕轨；配音可选（`tts_enabled=true` 且镜头有有效声线时才要求 AUDIO）。`compose` 缺图片/字幕返回 `compose_incomplete`，缺配音只告警并静音合成；`auto_advance=false` 时字幕任务完成后不会自动补派合成。
+
 
 #### 创作参数 `gen_params`（工作台 Stage A1）
 
@@ -202,6 +242,7 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 | `create_type` | ⏳ 保留字段 | 携带时在生成结果 `metadata.unsupported_params` 中明示"未参与生成"，不静默宣称已生效 |
 | `duration` | ⏳ 保留字段 | 同上 |
 | `count` | ⏳ 保留字段 | 同上 |
+| `tts_enabled` | ✅ 创作流程 | 布尔，缺省 `true`。`false` 时不派发 TTS（creator flow 与 legacy 派发/重做/批量/提案一致跳过）、字幕按对白长度估算、合成输出静音视频且不消费历史 AUDIO；成本与任务预估不计配音。`true` 时只为有有效声线的对白镜头派发 TTS |
 
 有效参数回显：IMAGE/PREVIEW/VIDEO Asset 的 `parameters` 与 `metadata.gen_params` 记录本次生成实际使用的参数；未支持字段记录在 `metadata.unsupported_params`。缺省（三层均未配置）时保持既有行为（默认 9:16 竖画布，payload 不带 aspect_ratio）。
 

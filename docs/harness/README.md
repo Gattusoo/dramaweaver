@@ -205,6 +205,7 @@
 
 - [experience-cards.md](experience-cards.md)：26 条经验卡片
 - [decision-log.md](decision-log.md)：决策、拒绝项、退役记录
+- [verification-ledger.md](verification-ledger.md)：真实环境验证台账（已验证/未验证/模拟验证）
 - `docs/research/plan-ir-blocker-decisions.md`：P1-3 B1–B8 定向调研与决策
 - `docs/research/harness-architecture-comparison.md`：Pi / Claude Code / Codex 研究快照
 - `docs/research/shortplay-agent-unique-needs.md`：短剧 Agent 独特需求
