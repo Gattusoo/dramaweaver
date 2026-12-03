@@ -40,9 +40,9 @@
 
 ### Requirement: 模型发现与导入的类型契约
 
-模型发现接口 SHALL 返回可选的类型建议，但 SHALL NOT 把无法判断的模型静默标为 LLM。`GET /api/ai-gateway/providers/{id}/models/` 的 `models[]` SHALL 包含 `suggested_model_type`（可空）、`model_type_source`（`upstream_metadata` / `name_heuristic` / `unknown`）与 `confidence`（`high` / `low` / `none`）；`existing` SHALL 包含已导入模型的 `{model_name, model_type, is_active}`。
+模型发现接口 SHALL 返回可选的类型建议，但 SHALL NOT 把无法判断的模型静默标为 LLM。`GET /api/ai-gateway/providers/{id}/models/` 的 `models[]` SHALL 包含 `suggested_model_type`（可空）、`suggested_protocol`（可空，须与建议类型同能力族）、`model_type_source`（`upstream_metadata` / `name_heuristic` / `unknown`）与 `confidence`（`high` / `low` / `none`）；`existing` SHALL 包含已导入模型的 `{model_name, model_type, api_protocol, is_active}`。
 
-导入接口 SHALL 接受显式选择 `models: [{model_name, model_type}]`；每项 `model_type` SHALL 属于 `LLM / IMAGE / TTS / VIDEO`。未提供 `models` 也未提供兼容字段 `model_names` 时 SHALL 返回 400 `selection_required`，SHALL NOT 默认导入全部模型。仅提供 `model_names` 时，系统 SHALL 按 provider 的默认类型导入，并在响应 `warnings` 中标注 `legacy_default_type`。已存在的 `(provider, model_name)` SHALL 跳过；请求类型与既有类型不同时 SHALL 在 `conflicts` 中报告，SHALL NOT 静默改类型。`imported` / `skipped` / `failed` / `conflicts` 计数 SHALL 与数据库实际变化一致。
+导入接口 SHALL 接受显式选择 `models: [{model_name, model_type, api_protocol?}]`；每项 `model_type` SHALL 属于 `LLM / IMAGE / TTS / VIDEO`，可选 `api_protocol` SHALL 属于支持协议且与类型同能力族，缺省继承 `provider.api_protocol`。未提供 `models` 也未提供兼容字段 `model_names` 时 SHALL 返回 400 `selection_required`，SHALL NOT 默认导入全部模型。仅提供 `model_names` 时，系统 SHALL 按 provider 的默认类型导入，并在响应 `warnings` 中标注 `legacy_default_type`。已存在的 `(provider, model_name)` SHALL 跳过；请求类型或协议与既有不同时 SHALL 在 `conflicts` 中报告，SHALL NOT 静默改类型/协议。`imported` / `skipped` / `failed` / `conflicts` 计数 SHALL 与数据库实际变化一致。
 
 #### Scenario: 混合模态发现不误标
 
@@ -51,8 +51,13 @@
 
 #### Scenario: 显式选择导入
 
-- **WHEN** 客户端提交 `models=[{model_name:"agnes-2.5-flash",model_type:"LLM"},{model_name:"agnes-image-2.1-flash",model_type:"IMAGE"}]`
-- **THEN** 只创建这两条 AIModel，类型分别为 LLM/IMAGE；其他发现结果不落库
+- **WHEN** 客户端提交 `models=[{model_name:"agnes-2.5-flash",model_type:"LLM",api_protocol:"openai_chat"},{model_name:"agnes-image-2.1-flash",model_type:"IMAGE",api_protocol:"openai_images"}]`
+- **THEN** 只创建这两条 AIModel，类型/协议分别为 LLM+openai_chat / IMAGE+openai_images；其他发现结果不落库
+
+#### Scenario: 同 provider 混合协议导入
+
+- **WHEN** 一个聚合 provider 下导入 LLM（openai_chat）、TTS（openai_audio_speech）、IMAGE（openai_images）三条模型
+- **THEN** 三条均保存成功，各模型记录自己的 api_protocol；协议与类型不匹配的项返回 400，不落库
 
 #### Scenario: 缺少选择被拒
 
@@ -64,21 +69,23 @@
 - **WHEN** 客户端只提交 `model_names=["agnes-2.5-flash"]`
 - **THEN** 按 provider 默认类型导入，响应 `warnings` 含 `legacy_default_type`
 
-#### Scenario: 类型冲突不静默覆盖
+#### Scenario: 类型/协议冲突不静默覆盖
 
-- **WHEN** 已存在 `agnes-image-2.1-flash` 为 IMAGE，客户端再次以 LLM 导入同名模型
-- **THEN** 该模型进入 `conflicts`，已有行类型不变
+- **WHEN** 已存在 `agnes-image-2.1-flash` 为 IMAGE+openai_images，客户端再次以 LLM+openai_chat 导入同名模型
+- **THEN** 该模型进入 `conflicts`，已有行类型与协议不变
 
 #### Scenario: 已导入模型标记
 
 - **WHEN** 客户端 GET 供应商模型发现
-- **THEN** `existing` 返回已导入模型的 `model_name / model_type / is_active`，供前端按模态分组
+- **THEN** `existing` 返回已导入模型的 `model_name / model_type / api_protocol / is_active`，供前端按模态/协议分组
 
 ### Requirement: 协议优先的供应商与模型配置
 
-系统 SHALL 区分**协议**（线协议）与**厂商**（provider 连接）：适配器 SHALL 按协议注册，SHALL NOT 为每个 OpenAI 兼容厂商新增适配器类或厂商别名。支持的协议 SHALL 至少包含 `openai_chat`、`openai_responses`、`anthropic_messages`、`openai_images`、`openai_audio_speech`，以及线协议不同的 `comfyui_workflow`、`bfl_async`、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`、`kling_async`、`hailuo_async`。
+系统 SHALL 区分**协议**（线协议）与**厂商**（provider 连接）：适配器 SHALL 按协议注册，SHALL NOT 为每个 OpenAI 兼容厂商新增适配器类或厂商别名。支持的协议 SHALL 至少包含 `openai_chat`、`openai_responses`、`anthropic_messages`、`openai_images`、`openai_audio_speech`、`openai_videos`，以及线协议不同的 `comfyui_workflow`、`bfl_async`、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`、`kling_async`、`hailuo_async`；`custom_openai` SHALL 作为可配置路径的 OpenAI 兼容兜底协议。
 
 `AIProvider.api_protocol` SHALL 表示默认协议；`AIModel.api_protocol` SHALL 可覆盖。协议解析顺序 SHALL 为 `model.api_protocol` → `provider.api_protocol` → 兼容 `adapter_type` 别名 → 按请求能力默认。协议 SHALL 与请求能力族匹配（LLM/IMAGE/TTS/VIDEO），不匹配 SHALL 返回/抛出 `protocol_capability_mismatch`，SHALL NOT 发起调用。`adapter_type` 的既有厂商值 SHALL 继续可读可写并归一为协议（旧客户端不破坏），SHALL NOT 要求数据迁移；新增 OpenAI 兼容厂商 SHALL 只需创建 provider 与 AIModel，不得新增厂商专属别名。
+
+`AIProvider.protocol_config`（JSON，可空）SHALL 仅用于 `custom_openai` 的路径覆盖，允许键 `models_path/chat_path/images_path/audio_path/videos_path`；值 SHALL 为 `/` 开头的相对路径且不得包含 `://`、`..` 或查询串；不得覆盖 host/scheme。未配置时使用协议默认路径。系统 SHALL NOT 支持任意 wire-format 脚本或请求体映射。
 
 #### Scenario: 同一协议服务多个厂商
 
@@ -87,13 +94,18 @@
 
 #### Scenario: 聚合供应商按模型覆盖协议
 
-- **WHEN** 一个 provider 的 `api_protocol="openai_chat"`，其下 IMAGE 模型 `api_protocol="openai_images"`、TTS 模型 `api_protocol="openai_audio_speech"`
+- **WHEN** 一个 provider 的 `api_protocol="openai_chat"`，其下 IMAGE 模型 `api_protocol="openai_images"`、TTS 模型 `api_protocol="openai_audio_speech"`、VIDEO 模型 `api_protocol="openai_videos"`
 - **THEN** 各模型调用使用自己的协议；未覆盖的 LLM 模型继承 provider 默认
 
 #### Scenario: 旧 adapter_type 自动归一
 
 - **WHEN** 存量 provider `adapter_type="deepseek"`、`api_protocol` 为空，调用 LLM
 - **THEN** 解析为 `openai_chat`，调用行为与现状一致；读取仍回显原 `adapter_type`
+
+#### Scenario: 旧 custom_openai 别名
+
+- **WHEN** 存量 provider `adapter_type="custom_openai"`、`api_protocol` 为空、`protocol_config` 为空
+- **THEN** 解析为 `custom_openai` 协议，LLM 仍调用 `/chat/completions`，与改造前一致；显式提交 `api_protocol="custom_openai"` 不触发 `protocol_conflict`
 
 #### Scenario: 协议与能力不匹配
 
@@ -159,3 +171,54 @@
 
 - **WHEN** admin PATCH `capabilities={"parameters":{"schema_version":2,"fields":[]}}`
 - **THEN** 返回 400 字段级错误，不写入
+
+### Requirement: 协议探测与可用模型推荐
+
+系统 SHALL 提供协议探测端点，使用户在填入 `base_url`（+ 凭证）后检测端点实际支持的协议族与可用模型，SHALL NOT 要求用户先猜 `adapter_type`：
+
+- `POST /api/ai-gateway/providers/{id}/probe/`：已保存 provider；admin。
+- `POST /api/ai-gateway/providers/probe/`：未保存，body `{base_url, api_key, visibility}`；仅 admin；key SHALL 只用于本次探测，SHALL NOT 入库、回显或写入日志。
+- 请求可选 `{deep: bool}`；默认 `deep=false`。
+
+探测 SHALL 按能力族检查候选端点：`GET /models`（目录）、`POST /chat/completions`（openai_chat）、`POST /responses`（openai_responses）、`POST /v1/messages`（anthropic_messages）、`POST /images/generations`（openai_images）、`POST /audio/speech`（openai_audio_speech）、`POST /videos`（openai_videos）。默认 SHALL 发送 `{}` 或最小非法请求，仅以协议特征性 400/422 校验错误判定 `compatible`；HTTP 200 表示空请求被接受（无法证明协议且可能已有副作用），SHALL 标为 `unsupported` 并提示 `deep=true`（仅 LLM）确认；SHALL NOT 发送有效生成请求、SHALL NOT 产生计费。`deep=true` SHALL 仅对 LLM 协议发 `max_tokens=1` 的最小请求验证可用性；IMAGE/TTS/VIDEO SHALL 返回 `deep_not_supported`，不得深度生成。目录为空或无法确定测试模型时，LLM 深度探测 SHALL 返回 `deep_unavailable`，SHALL NOT 猜测模型名。
+
+每项结果 SHALL 包含 `family`、`protocol`、`endpoint`、`status`（`compatible` / `auth_required` / `not_found` / `unsupported` / `error`）、`http_status` 与分类 `evidence`；SHALL NOT 回显上游响应体。响应 SHALL 包含可用模型列表及每项 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`，以及 `recommendation`（如 `openai_chat+openai_audio_speech+openai_videos` / `custom_openai` / `manual`）。
+
+探测 SHALL 只读：SHALL NOT 改写 provider 的 `api_protocol`/`protocol_config`、SHALL NOT 创建 AIModel、SHALL NOT 覆盖已有配置。全部标准协议不匹配时，系统 SHALL 返回 `custom_openai` 或 `manual` 建议，允许用户手动选择协议/填模型；SHALL NOT 自动创建。
+
+探测请求 SHALL 走 `safe_request`（SSRF/重定向/DNS rebinding 防护），单项超时 ≤8s、总请求数 ≤8（目录探测在首个成功路径后短路）；错误 SHALL 分类脱敏，不记录 key 或响应体。
+
+#### Scenario: 混合端点探测
+
+- **WHEN** 假端点实现 `/models`、`/chat/completions`、`/audio/speech`，未实现 `/responses`
+- **THEN** 返回 openai_chat 与 openai_audio_speech 为 `compatible`（400 校验错误）、openai_responses 为 `not_found`；模型列表含对应模型与建议协议；未发送有效生成请求、无计费
+
+#### Scenario: 视频协议探测
+
+- **WHEN** 假端点实现 `POST /videos` 并对 `{}` 返回缺 model/prompt 的 400
+- **THEN** openai_videos 为 `compatible`；模型建议为 VIDEO + openai_videos；不发送有效视频生成请求、不产生计费
+
+#### Scenario: 认证失败分类
+
+- **WHEN** 端点对所有探测返回 401
+- **THEN** 各协议状态为 `auth_required`，不标 `compatible`；不泄露响应体
+
+#### Scenario: 未保存探测不持久化
+
+- **WHEN** admin 调用未保存探测并传入 api_key
+- **THEN** 探测完成返回结果；数据库无新 provider、无模型；响应/日志不含 key
+
+#### Scenario: 全不匹配回退
+
+- **WHEN** 标准协议端点均返回 404，但 `/models` 返回 OpenAI 形状的模型列表
+- **THEN** `recommendation="custom_openai"`；不自动创建 provider/model，等待用户显式选择/导入
+
+#### Scenario: 探测只读
+
+- **WHEN** 对已有 provider 执行探测
+- **THEN** provider.api_protocol/protocol_config、AIModel 均不变；仅返回探测结果
+
+#### Scenario: 深度探测仅 LLM
+
+- **WHEN** `deep=true` 且探测 TTS/IMAGE/VIDEO
+- **THEN** 返回 `deep_not_supported`，不发送生成请求、不产生计费

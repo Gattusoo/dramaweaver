@@ -1,6 +1,6 @@
 # Proposal: 供应商模型能力分型、协议适配与生命周期（protocol-first routing, parameter contracts）
 
-> 状态：P0 已实施（12/61 任务）；P1–P4 规划中。2026-12-03 立项。
+> 状态：P0 已实施（12/71 任务）；P1–P5 规划中。2026-12-03 立项。
 > 本变更只定义后端契约与实施任务，不改业务代码；前端模型选择/批量管理界面由 `shortplayweb` 仓库按此契约另立 change。
 
 ## Why
@@ -28,10 +28,10 @@
 
 ### 2. 模型发现与导入契约
 
-- 实时发现返回 `suggested_model_type`（可空）、`model_type_source`（`upstream_metadata` / `name_heuristic` / `unknown`）、`confidence`（`high` / `low` / `none`）；**SHALL NOT** 把无法判断的模型静默标成 LLM。
-- 导入 SHALL 接受显式选择 `models: [{model_name, model_type}]`；未提供任何选择时返回 `400 selection_required`，不再默认导入全部。
+- 实时发现返回 `suggested_model_type`（可空）、`suggested_protocol`（可空，协议族须匹配类型）、`model_type_source`（`upstream_metadata` / `name_heuristic` / `unknown`）、`confidence`（`high` / `low` / `none`）；**SHALL NOT** 把无法判断的模型静默标成 LLM。
+- 导入 SHALL 接受显式选择 `models: [{model_name, model_type, api_protocol?}]`；未提供任何选择时返回 `400 selection_required`，不再默认导入全部。`api_protocol` 缺省继承 provider，非空时校验协议族与 `model_type` 匹配。
 - 兼容旧 `model_names`：按 provider 的默认类型导入，并在响应 `warnings` 标注 `legacy_default_type`；新前端必须使用显式类型。
-- `GET /providers/{id}/models/` 的 `existing` 扩展为 `{model_name, model_type, is_active}`，供前端按模态分组与标记。
+- `GET /providers/{id}/models/` 的 `existing` 扩展为 `{model_name, model_type, api_protocol, is_active}`，供前端按模态/协议分组与标记。
 - 目录（发现结果）与启用（AIModel）保持两层，不在发现阶段写库。
 
 ### 3. 配置期类型校验
@@ -49,28 +49,38 @@
 
 ### 5. 协议优先的适配器与 Provider 配置
 
-- 适配器按**线协议**分型，不按厂商：`openai_chat`（Chat Completions）、`openai_responses`（Responses API）、`anthropic_messages`（Anthropic Messages）、`openai_images`（Images generations）、`openai_audio_speech`（Audio speech），以及线协议本身不同的 `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`。
-- Provider 只承担连接（base_url / 凭证 / 限额 / 优先级）；`AIProvider.api_protocol` 记录默认协议，`AIModel.api_protocol` 可覆盖。同一聚合 base_url 下的 LLM/TTS/图像模型可分别使用不同协议。
+- 适配器按**线协议**分型，不按厂商：`openai_chat`（Chat Completions）、`openai_responses`（Responses API）、`anthropic_messages`（Anthropic Messages）、`openai_images`（Images generations）、`openai_audio_speech`（Audio speech）、`openai_videos`（Videos），以及线协议本身不同的 `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`；`custom_openai` 为**可配置路径的 OpenAI 兼容协议**，作为标准协议都不匹配时的兜底。
+- 协议与能力族绑定：`openai_chat` / `openai_responses` / `anthropic_messages` 仅用于 LLM；`openai_images` / `openai_audio_speech` / `openai_videos` 分别用于 IMAGE / TTS / VIDEO。同属“OpenAI 兼容”不等于可跨模态复用；跨族配置返回 `protocol_capability_mismatch`。
+- Provider 只承担连接（base_url / 凭证 / 限额 / 优先级 / 默认协议）；`AIProvider.api_protocol` 记录默认协议，`AIModel.api_protocol` 可覆盖。同一聚合 base_url 下的 LLM/TTS/图像/视频模型可分别使用不同协议。`AIProvider.protocol_config`（JSON，可空）承载 `custom_openai` 的路径覆盖（models/chat/images/audio/videos），不引入任意 wire-format 脚本。
 - 兼容：既有 `adapter_type` 的厂商别名（openai/deepseek/qwen/.../custom_openai、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）保留为**兼容别名**，旧客户端可写、解析层归一为协议；旧数据无需改写即可运行。新增 OpenAI 兼容厂商 SHALL 只需建 provider + model，不新增适配器代码。
+- 新增协议探测：保存/填写 base_url 后，可探测该端点实际支持哪些协议族（LLM/IMAGE/TTS/VIDEO）及可用模型；探测默认零计费（用 `{}`/最小非法请求，按 400/422 校验错误确认端点存在），可选对 LLM 做 1-token 深度探测；结果只作建议，不回写配置、不自动导入。
 - `build_adapter(provider, model=None)` 解析顺序：`model.api_protocol` → `provider.api_protocol` → 兼容 `adapter_type` 别名 → 按请求能力默认；协议必须与请求能力匹配，不匹配抛 `protocol_capability_mismatch`。
 - 新增 `openai_responses` 协议适配器：generate / chat / tools / usage 映射；流式可后置。用于 OpenAI Responses 及兼容端点，不再为每个厂商新增适配器类。
 - provider 连通性测试支持 `model_id`；未指定时只选与 `provider_type` 匹配的模型，避免再次命中错误类型/遗留模型；响应回显实际协议与模型。
 
 ### 6. 迁移与兼容
 
-- 新迁移：新增 `AIProvider.api_protocol`、`AIModel.api_protocol`（均可空）与 `(provider, model_name)` 唯一约束；`adapter_type` 保留为兼容字段，不回写既有 `model_type`，不删除数据。旧 `adapter_type` 值在解析层归一为协议，不要求数据迁移。
+- 新迁移：新增 `AIProvider.api_protocol`、`AIProvider.protocol_config`、`AIModel.api_protocol`（均可空/默认空）与 `(provider, model_name)` 唯一约束；`adapter_type` 保留为兼容字段，不回写既有 `model_type`，不删除数据。旧 `adapter_type` 值在解析层归一为协议，不要求数据迁移。
 - 新增 `python manage.py audit_model_capabilities`：只读报告类型错标、重复模型名、被引用模型、非法协议；支持 `--provider` 与 `--json`。
 - 现有误标模型由管理员通过 PATCH 修正或批量下线；在修正前，严格路由保证它们不会被错误能力调用。
 - 本次不改变计费、成本、任务类型；`CostRecord.provider_type` 仍按实际调用能力记录。
 
 ### 7. 模型参数契约与运行时协商（全模态）
 
-- 在 `AIModel.capabilities.parameters` 中约定统一参数契约（不新增表字段）：`schema_version / source / strict / input_modalities / output_modalities / limits / fields`；`fields` 使用 Gateway 规范名（`voice_id`、`response_format`、`size`、`duration`、`max_tokens` 等），支持 enum / integer / number / boolean / string / any 与 default / min / max / required。协议适配器负责把规范名映射为各自线名（如 Responses 的 `max_tokens` → `max_output_tokens`）。
+- 在 `AIModel.capabilities.parameters` 中约定统一参数契约（不新增表字段）：`schema_version / source / strict / input_modalities / output_modalities / limits / fields`；`fields` 使用 Gateway 规范名（`voice_id`、`response_format`、`size`、`duration`、`max_tokens` 等），支持 enum / integer / number / boolean / string / any 与 default / min / max / required。协议适配器负责把规范名映射为各自线名（如 Responses 的 `max_tokens` → `max_output_tokens`、TTS 的 `voice_id` → `voice`、Videos 的 `duration` → `seconds` 与 `aspect_ratio` → `size`）。
 - 发现层按**协议**选择来源：`openai_chat` / `openai_responses` 走 `/models` 并解析 `supported_parameters`、`architecture.*`、`context_length`、`top_provider.max_completion_tokens`；`anthropic_messages` 走 `/v1/models`；`openai_audio_speech` 在 OpenRouter 主机上走 `/audio/speech/models`，解析 `output_modalities[].supported_parameters`（enum values，`voice` → `voice_id`）；其余协议使用静态目录。上游缺失即为未知，不猜测；无法解析则无契约。
 - 静态 `KNOWN_MODELS` 按**协议**分组，仅为官方文档可核实的模型声明参数（IMAGE/VIDEO/TTS）；自定义/未知模型保持无契约。
 - 运行时按所选模型协商：`strict=true` 时只下发声明字段；非法/缺席值取默认或首值并产生结构化警告；未声明参数丢弃并记录；`strict` 缺席/false 时保持现状（兼容自定义供应商）。
 - TTS：声线不在声明枚举内时用默认/首声线并记录 `voice_substituted`；仅声明 `pcm` 时请求 `pcm` 并封装为 WAV（默认 24kHz/单声道/16-bit，可配置），保证既有 ffprobe 校验与合成链路可用；协商模式下不再补适配器默认 `speed=1`/`mp3`。
 - 协商结果 `effective_params` / `warnings` 进入 Asset/TaskRecord metadata 与生成规格指纹；契约变化使旧指纹失效。
+
+### 8. 协议探测与可用模型拉取
+
+- 新增 `POST /api/ai-gateway/providers/{id}/probe/`（已保存 provider）与 `POST /api/ai-gateway/providers/probe/`（未保存：`{base_url, api_key, visibility}`，仅 admin，key 只用于本次探测、不落库、不回显）。填入 base_url 后即可检测，不要求先猜协议。
+- 探测按能力族逐项检查端点是否存在：`GET /models`（目录）、`POST /chat/completions`（openai_chat）、`POST /responses`（openai_responses）、`POST /v1/messages`（anthropic_messages）、`POST /images/generations`（openai_images）、`POST /audio/speech`（openai_audio_speech）、`POST /videos`（openai_videos）。默认发送 `{}`/最小非法请求，按 400/422 的协议特征错误确认端点存在，**零生成、零计费**；可选 `deep=true` 仅对 LLM 发 1-token 请求验证真实可用。
+- 每项返回 `status`（`compatible` / `auth_required` / `not_found` / `unsupported` / `error`）、`http_status`、`endpoint`、`evidence`（分类文案，不回显响应体）；同时返回可用模型列表与每项的 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`。
+- 探测结果只作建议：不自动写 `api_protocol`、不自动导入模型；前端据此预选并走既有显式导入。若所有标准协议均不匹配，前端可引导选择 `custom_openai`（可配置路径）或手动填模型；任意 wire-format 的脚本化协议不在本变更。
+- 安全：探测走 `safe_request`（SSRF/重定向/DNS rebinding 防护），每项超时 8s、总请求数 ≤8（目录路径成功即短路）；不记录 key 与响应体；custom 用户探测仍受 admin 权限限制（相邻缺口另立 change）。
 
 ## Non-goals
 
@@ -78,7 +88,8 @@
 - 不按模型名自动推断模态并作为权威结果；名称只作为低置信度建议，必须用户确认。
 - 不删除 `AIProvider.provider_type`；保留兼容与展示。
 - 不再按厂商扩展适配器别名；兼容别名保留但不得新增，新厂商不得新增厂商专属类。真正的专有协议除外（如 Kling/Hailuo 异步任务），按协议命名。
-- 不实现自动协议探测（同一 base_url 无法可靠判断 Chat Completions / Responses / Anthropic），由 provider/model 显式配置。
+- 探测 SHALL NOT 自动改写 provider/model 配置，SHALL NOT 发送有效生成请求（默认零计费）；`deep=true` 仅限 LLM 1-token 探测。
+- 不实现任意 wire-format 的用户脚本/DSL；`custom_openai` 只允许覆盖路径与少量头部，线格式仍须 OpenAI 兼容。完全专有协议需代码实现（另立 change）。
 - 不实现前端界面；不处理自定义供应商 owner 自助发现/测试的权限扩展（见“相邻缺口”）。
 
 ## 相邻缺口（不在本变更）
@@ -88,33 +99,35 @@
 ## Capabilities
 
 - MODIFIED `ai-gateway/routing-failover`：能力优先的三层路由与 A+B 降级链。
-- MODIFIED `ai-gateway/provider-management`：AIModel 类型校验/生命周期；模型发现与导入的类型契约；模型参数契约。
-- MODIFIED `ai-gateway/adapters`：协议注册表（不按厂商分型）、OpenAI Responses 协议、运行时参数协商与音频容器归一。
+- MODIFIED `ai-gateway/provider-management`：AIModel 类型校验/生命周期；模型发现与导入的类型契约；模型参数契约；协议探测与可用模型推荐。
+- MODIFIED `ai-gateway/adapters`：协议注册表（不按厂商分型）、`custom_openai` 路径覆盖、OpenAI Responses 协议、运行时参数协商与音频容器归一。
 - MODIFIED `data-model/ai-config`：AIProvider/AIModel 的 `api_protocol`、AIModel 实体字段与约束、A+B 解析、AgentConfig 写入类型校验。
 
 ## Impact
 
-- `apps/ai_gateway/models.py`：`AIProvider.api_protocol`、`AIModel.api_protocol`、唯一约束；新迁移。
-- `apps/ai_gateway/adapters.py`：协议注册表 / 别名解析 / OpenAI Responses 适配器 / TTS 协商模式拼包 / PCM→WAV。
+- `apps/ai_gateway/models.py`：`AIProvider.api_protocol`、`AIProvider.protocol_config`、`AIModel.api_protocol`、唯一约束；新迁移。
+- `apps/ai_gateway/adapters.py`：协议注册表 / 别名解析 / `custom_openai` 路径覆盖 / OpenAI Responses/Videos 适配器 / TTS 协商模式拼包 / PCM→WAV。
+- `apps/ai_gateway/probe.py`（新）：协议探测（候选端点、零计费证据判定、模型目录合并、超时/请求数上限）。
 - `apps/ai_gateway/parameters.py`（新）：参数契约解析、校验、协商与警告码。
 - `apps/ai_gateway/model_catalog.py`：协议优先的发现选择、LLM/TTS 参数映射、静态目录。
-- `apps/ai_gateway/views.py`：provider_models / import / provider_test / AIModelViewSet bulk + 删除保护；支持协议回显。
-- `apps/ai_gateway/serializers.py`：`api_protocol` 读写、`adapter_type` 兼容别名、`parameters` 结构校验。
+- `apps/ai_gateway/views.py`：provider_models / import / provider_test / provider 探测端点 / AIModelViewSet bulk + 删除保护；支持协议回显。
+- `apps/ai_gateway/serializers.py`：`api_protocol` / `protocol_config` 读写、`adapter_type` 兼容别名、`parameters` 结构校验。
 - `apps/ai_gateway/router.py`：`global_fallback` 与候选链类型匹配；`no_model_for_capability`。
 - `apps/ai_gateway/gateway.py`：调用前参数协商与 `_negotiation` 回传。
 - `apps/creation/serializers/agent.py`：模型槽位/failover 类型校验。
 - `apps/creation/tasks.py`、`pipeline/gen_params.py`、`pipeline/generation.py`：有效参数/警告落 metadata，指纹纳入契约摘要。
 - `apps/creation/management/commands/audit_model_capabilities.py`：新增只读审计命令。
-- 测试：`test_provider_model_capability.py`（新）、`test_router_model_type.py`（新）、`test_protocol_adapters.py`（新）、`test_model_parameters.py`（新）；相关既有 routing/agent/provider/adapter 测试回归。
+- 测试：`test_provider_model_capability.py`（新）、`test_router_model_type.py`（新）、`test_protocol_adapters.py`（新）、`test_protocol_probe.py`（新）、`test_model_parameters.py`（新）；相关既有 routing/agent/provider/adapter 测试回归。
 - 文档：`docs/API.md`、`docs/harness/decision-log.md`。
-- 前端 `shortplayweb`：模型选择按模态分组、协议选择/展示、批量启停/删除、删除影响提示、参数/声线摘要（另立 change）。
+- 前端 `shortplayweb`：模型选择按模态分组、协议选择/展示、base_url 协议探测入口、批量启停/删除、删除影响提示、参数/声线摘要（另立 change）。
 
 ## 依赖与协调
 
 - 先完成 `2026-12-03-backend-provider-model-metadata`（当前缺 spec delta，需补齐）；本变更复用其 `capabilities` 映射，不重复实现 context/free/vision 透传。
 - 该 change 的 proposal 引用不存在的 `provider-model-discovery` capability；补齐 delta 时应落到 `ai-gateway/provider-management`（与本变更一致），或新建 capability 后统一迁移，避免同一契约两处定义。
-- 两者都会修改 `model_catalog.py` 的 live 映射；按 metadata → capability 顺序实施与提交，避免并行冲突。
-- 协议改名与参数契约在同一次 P1/P3/P4 实施中完成：先落 `api_protocol` 字段与别名解析（P2/P3），再接发现与协商；避免 `model_catalog.py` 被两次改写。
+- 两者都会修改 `model_catalog.py` 的 live 映射；实施与提交顺序为 metadata → capability；归档顺序同为先按 `2026-12-03-backend-provider-model-metadata` 归档、再归档本变更，避免同 capability 的 spec delta 互相覆盖。
+- 协议改名与参数契约在同一次 P1/P3/P4 实施中完成：先落 `api_protocol`/`protocol_config` 字段与别名解析（P2/P3），再接发现、探测与协商；避免 `model_catalog.py` 被多次改写。
+- 协议探测（P5）依赖协议注册表（P3）与发现映射（P1/P4），按 P3 → P5 实施；probe 只调用只读/最小非法请求，不依赖计费闸。
 - 本变更不修改 `creator-mvp-flow` 的模型选择逻辑；其 `creation_models` 端点继续按 `capabilities.gen_params` 过滤，类型修正后自然收敛。
 
 ## Acceptance
@@ -127,4 +140,7 @@
 - LLM 模型声明 `supported_parameters` 不含 temperature 时，调用体不含 temperature；含 tools 时 `supports_tools=true` 且既有工具链不受影响。
 - 无 `parameters` 的自定义供应商调用体与现状逐字节一致（回归断言）。
 - 管理员写入非法 `parameters` 或非法协议返回 400；协议与请求能力不匹配返回 `protocol_capability_mismatch`。
+- 填入 base_url 即可探测：假端点同时实现 `/models` + `/chat/completions` + `/audio/speech` + `/videos`，探测返回对应协议 `compatible` 与模型列表；未实现 `/responses` 返回 `not_found`；401 返回 `auth_required`；探测不发有效生成请求、不产生计费。
+- 全不匹配时返回 `custom_openai` 建议或空列表，允许手动填模型；不自动写配置、不自动导入。
+- 导入请求支持每项 `api_protocol`，同一 provider 下可将 LLM 模型标 `openai_chat`、TTS 模型标 `openai_audio_speech`；类型/协议族不匹配 400。
 - `quality_gate --runtime` 0 error；`openspec validate --all --strict` 通过；全量测试记录在 tasks。

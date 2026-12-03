@@ -2,9 +2,9 @@
 
 ### Requirement: AIProvider 供应商实体
 
-系统 SHALL 支持 AIProvider 实体作为**连接与凭证目录**，记录 name（供应商名称）、provider_type（LLM / TTS / IMAGE / VIDEO，仅作为默认能力/展示提示）、api_protocol（调用协议标识，空表示按请求能力取默认）、adapter_type（**兼容字段，已弃用**，旧厂商别名只读解析到协议）、base_url（API 地址）、api_key_encrypted（平台 Key，可选）、visibility（platform / custom）、is_active、priority、rate_limit、timeout_seconds、retry_count。同一 provider_type 下允许多个 provider 存在，通过 priority 排序形成全局降级链。
+系统 SHALL 支持 AIProvider 实体作为**连接与凭证目录**，记录 name（供应商名称）、provider_type（LLM / TTS / IMAGE / VIDEO，仅作为默认能力/展示提示）、api_protocol（调用协议标识，空表示按请求能力取默认）、protocol_config（JSON，可空，仅 `custom_openai` 的路径覆盖）、adapter_type（**兼容字段，已弃用**，旧厂商别名只读解析到协议）、base_url（API 地址）、api_key_encrypted（平台 Key，可选）、visibility（platform / custom）、is_active、priority、rate_limit、timeout_seconds、retry_count。同一 provider_type 下允许多个 provider 存在，通过 priority 排序形成全局降级链。
 
-协议是**线协议**而非厂商：`openai_chat` / `openai_responses` / `anthropic_messages` / `openai_images` / `openai_audio_speech` / `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`。同一协议 SHALL 服务多个厂商；新增 OpenAI 兼容厂商 SHALL NOT 要求新增协议实现或厂商专属别名。`api_protocol` 与 `adapter_type` 同时提交且归一后不一致时 SHALL 返回 400 `protocol_conflict`。`adapter_type` 的既有厂商值（openai/deepseek/qwen/claude/.../custom_openai、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 继续可读并按别名解析，不要求数据迁移。
+协议是**线协议**而非厂商：`openai_chat` / `openai_responses` / `anthropic_messages` / `openai_images` / `openai_audio_speech` / `openai_videos` / `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`。同一协议 SHALL 服务多个厂商；新增 OpenAI 兼容厂商 SHALL NOT 要求新增协议实现或厂商专属别名。`api_protocol` 与 `adapter_type` 同时提交且归一后不一致时 SHALL 返回 400 `protocol_conflict`。`adapter_type` 的既有厂商值（openai/deepseek/qwen/claude/.../custom_openai、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 继续可读并按别名解析，不要求数据迁移。
 
 平台供应商（visibility=platform）SHALL 仅由平台管理员配置，可携带平台 Key，可经白名单指向内网。自定义供应商（visibility=custom）SHALL 由已认证用户创建，SHALL NOT 携带平台 Key，SHALL 仅接受公网 HTTPS。用户自带 Key SHALL 存储于用户凭证表，SHALL NOT 存入本目录。
 
@@ -27,6 +27,11 @@
 
 - **WHEN** 请求同时提交 api_protocol="openai_responses" 与 adapter_type="deepseek"（归一为 openai_chat）
 - **THEN** 返回 400 `protocol_conflict`，不写入
+
+#### Scenario: custom_openai 路径覆盖
+
+- **WHEN** provider.api_protocol="custom_openai"、protocol_config={"chat_path":"/custom/chat","models_path":"/custom/models"}
+- **THEN** 调用使用这些相对路径拼接到 base_url；未配置的路径使用协议默认；`..`、`://` 或查询串返回 400
 
 #### Scenario: 同类型多供应商降级排序
 

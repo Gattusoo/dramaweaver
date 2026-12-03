@@ -7,7 +7,8 @@
 - LLM：`openai_chat`（OpenAI Chat Completions 兼容）、`openai_responses`（OpenAI Responses 兼容）、`anthropic_messages`（Anthropic Messages 兼容）。
 - IMAGE：`openai_images`（OpenAI Images generations 兼容）、`comfyui_workflow`、`bfl_async`。
 - TTS：`openai_audio_speech`（OpenAI Audio Speech 兼容）、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`。
-- VIDEO：`kling_async`、`hailuo_async`。
+- VIDEO：`openai_videos`（OpenAI Videos 兼容）、`kling_async`、`hailuo_async`。
+- 兜底：`custom_openai`（可配置路径的 OpenAI 兼容协议，按请求能力映射到 chat/images/audio/videos/models 路径）。
 
 `build_adapter(provider, model=None)` SHALL 按顺序解析协议：`model.api_protocol` → `provider.api_protocol` → 兼容 `provider.adapter_type` 别名 → 按请求能力默认。旧厂商别名（openai/deepseek/qwen/.../custom_openai、claude、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 只读归一为协议，SHALL NOT 再新增厂商别名。解析出的协议 SHALL 与请求能力族匹配；不匹配 SHALL 抛出 `protocol_capability_mismatch`，SHALL NOT 发起上游请求。
 
@@ -36,6 +37,35 @@
 - **WHEN** provider/model 配置了注册表外的协议标识
 - **THEN** 构造适配器失败并返回明确错误，列出支持的协议；不回退到任意协议
 
+### Requirement: custom_openai 路径覆盖
+
+系统 SHALL 提供 `custom_openai` 协议作为 OpenAI 兼容兜底：当端点不匹配任一标准协议路径、但线格式仍为 OpenAI 兼容时，允许按能力覆盖路径。路径覆盖 SHALL 存于 `AIProvider.protocol_config`（JSON，可空），允许键 `models_path` / `chat_path` / `images_path` / `audio_path` / `videos_path`；值 SHALL 为 `/` 开头的相对路径，不得包含 `://`、`..` 或查询串。未配置的键 SHALL 使用协议默认路径；路径 SHALL 只拼接到已通过 SSRF 校验的 `base_url`，SHALL NOT 覆盖 host/scheme。系统 SHALL NOT 支持任意请求体映射、用户脚本或非 OpenAI 线格式；完全专有协议须新增协议实现。
+
+#### Scenario: 自定义 chat 路径
+
+- **WHEN** provider.api_protocol="custom_openai"、protocol_config={"chat_path":"/custom/chat","models_path":"/custom/models"}
+- **THEN** LLM 调用使用 `{base_url}/custom/chat`，模型发现使用 `{base_url}/custom/models`；其余能力使用默认路径
+
+#### Scenario: 自定义视频路径
+
+- **WHEN** provider.api_protocol="custom_openai"、protocol_config={"videos_path":"/custom/videos"}
+- **THEN** VIDEO 创建任务使用 `{base_url}/custom/videos`，轮询与内容下载沿用该路径下的任务 id；不覆盖 host/scheme
+
+#### Scenario: 未配置路径回退默认
+
+- **WHEN** provider.api_protocol="custom_openai" 且 protocol_config 为空
+- **THEN** 各能力使用协议默认路径（`/chat/completions`、`/images/generations`、`/audio/speech`、`/videos`、`/models`）
+
+#### Scenario: 非法路径被拒
+
+- **WHEN** protocol_config 含 `chat_path="https://evil.example/chat"`、`"../admin"` 或带查询串
+- **THEN** 保存/调用前返回 400，不发起上游请求
+
+#### Scenario: 非 OpenAI 线格式不冒充
+
+- **WHEN** 端点要求完全专有的请求/响应格式
+- **THEN** `custom_openai` SHALL NOT 被描述为可支持；系统提示需实现新协议（另立 change）
+
 ### Requirement: OpenAI Responses 协议适配
 
 系统 SHALL 提供 `openai_responses` 协议适配器，实现 `LLMAdapter` 的 `generate` 与 `chat`。请求 SHALL 映射为 Responses API：`input`（由内部 content-block 消息转换）、`instructions`（system）、`max_output_tokens`（规范名 `max_tokens`）、`text.format`（规范名 `response_format`）、`tools`、`temperature`、`top_p`。响应解析 SHALL：优先取 `output_text`；否则拼接 `output[].content[].type=output_text` 的 `text`；`function_call` 项 SHALL 转为内部 `tool_use` block；`usage.input_tokens` / `usage.output_tokens` SHALL 映射为统一 usage；`status=incomplete` 且 `incomplete_details.reason=max_output_tokens` SHALL 映射为 `stop_reason=max_tokens`。HTTP 200 且 body 含 `error` 时 SHALL 抛业务错误。
@@ -59,6 +89,25 @@
 
 - **WHEN** 端点返回 HTTP 200 且 body 为 `{"error": {...}}`
 - **THEN** 抛出业务错误，不返回空文本
+
+### Requirement: OpenAI Videos 协议适配
+
+系统 SHALL 提供 `openai_videos` 协议适配器，实现 VIDEO 生成。创建 SHALL 使用 `POST /videos`，请求映射为 `model`、`prompt`、`seconds`（规范名 `duration`，取值 4/8/12）、`size`（规范名 `aspect_ratio` 按模型声明映射为 `WxH`）、`input_reference`（规范名 `last_frame_image` / 参考图）。适配器 SHALL 轮询 `GET /videos/{id}` 至 `completed` / `failed`，成功时 `GET /videos/{id}/content` 下载视频字节；SHALL 设置轮询间隔与总超时，超时/失败按异步任务失败处理，SHALL NOT 在创建请求中同步等待生成完成。上游不声明 `seconds`/`size` 约束时 SHALL NOT 猜测合法值。
+
+#### Scenario: 创建并轮询
+
+- **WHEN** VIDEO 模型 api_protocol="openai_videos"，调用参数 duration=8、aspect_ratio="9:16"
+- **THEN** 创建请求为 `POST /videos`，body 含 `seconds=8` 与契约映射的 `size`；随后轮询任务并在完成后下载内容
+
+#### Scenario: 失败任务
+
+- **WHEN** 轮询返回 `status=failed` 或超时
+- **THEN** 适配器抛出可重试的生成错误，不返回空字节，不写成功资产
+
+#### Scenario: 未声明参数不猜
+
+- **WHEN** 模型契约未声明 `seconds` / `size`
+- **THEN** 适配器不发送未声明的 `seconds` / `size`；使用上游/模型默认
 
 ### Requirement: 运行时参数协商
 
