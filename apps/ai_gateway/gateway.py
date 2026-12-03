@@ -12,7 +12,12 @@ from .circuit_breaker import CircuitBreaker
 from .cost_tracker import record_cost
 from .rate_limiter import RateLimiter
 from .redis_client import get_store
-from .router import build_candidate_chain, build_chat_chain
+from .router import (
+    available_model_summary,
+    build_candidate_chain,
+    build_chat_chain,
+    model_type_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +95,8 @@ class AIGateway:
         )
         if not candidates:
             raise AIGatewayError(
-                f"无可用 {provider_type} 候选（主模型未配置且无全局备用）",
+                f"no_model_for_capability: 请求能力 {model_type_for(provider_type)} 无可用模型；"
+                f"当前启用模型分布: {available_model_summary()}",
                 provider_type=provider_type,
             )
         return self._route(provider_type, candidates, payload,
@@ -112,7 +118,9 @@ class AIGateway:
             candidates = build_chat_chain(agent_config, breaker=self.breaker, user=owner)
         if not candidates:
             raise AIGatewayError(
-                "无可用的支持工具调用的 LLM 模型（需在 AIModel.capabilities 中设置 supports_tools）",
+                "no_model_for_capability: 无可用的支持工具调用的 LLM 模型"
+                "（需在 AIModel.capabilities 中设置 supports_tools）；"
+                f"当前启用模型分布: {available_model_summary()}",
                 provider_type="LLM",
             )
         payload = {**params, "messages": messages, "system": system, "tools": tools or []}
@@ -135,8 +143,12 @@ class AIGateway:
             owner = getattr(agent_config, "created_by", None)
             candidates = build_vision_chain(agent_config, breaker=self.breaker, user=owner)
         if not candidates:
-            raise AIGatewayError("无可用的视觉模型（需在 AIModel.capabilities 中设置 supports_vision）",
-                                 provider_type="LLM")
+            raise AIGatewayError(
+                "no_model_for_capability: 无可用的视觉模型"
+                "（需在 AIModel.capabilities 中设置 supports_vision）；"
+                f"当前启用模型分布: {available_model_summary()}",
+                provider_type="LLM",
+            )
         block = _vision_block(image_url)
         messages = [{"role": "user", "content": [
             {"type": "image", **block},

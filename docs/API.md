@@ -443,6 +443,7 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 字段：`id, name, description, llm_model, tts_model, image_model, video_model, llm_model_id, tts_model_id, image_model_id, video_model_id, llm_failover, tts_failover, image_failover, video_failover, retry_count, retry_backoff, fallback_on_limit, default_audit_mode, default_redo_granularity, consistency_mode, prompt_templates, style_params, is_template, created_by, created_at`
 - `*_model_id`：写侧外键；`*_failover`：降级链 JSON（模型 id 列表）。
 - **模型可用性校验（创建/更新）**：所有模型引用（主模型五字段 + 五条降级链）必须通过 `is_model_usable_for_user`——platform 模型人人可用；custom 模型须为本人供应商且有启用凭证；不可用 → `400`，字段级错误使用拒绝原因（含模型/供应商名）。历史配方若含不可用引用，更新时可能被拒，需先调整为可用模型。
+- **模型类型校验（创建/更新）**：`llm_model_id` / `assistant_model_id` 须为 `model_type=LLM`，`image_model_id` 须为 `IMAGE`、`tts_model_id` 须为 `TTS`、`video_model_id` 须为 `VIDEO`；五个 `*_failover` 每项须与对应能力一致。类型不匹配 → `400`，错误挂到对应字段（含模型名与期望类型）。PATCH 只校验本次提交的字段，历史错误数据不阻塞无关字段更新；运行期路由会跳过错误类型候选。
 - 创作助手：`assistant_model`（读）/ `assistant_model_id`（写）、`assistant_failover`、`assistant_budget` `{max_cost, max_iterations, max_tool_calls}`（默认不限费用 / 8 次迭代 / 20 次工具调用）。为空时回退 `llm_model` / `llm_failover`。所选模型须在 `capabilities` 中设置 `supports_tools: true`，否则 `400`。
 - **多级助手模型（Phase 3.3 成本优化）**：`assistant_models` `{small, medium, large}`（AIModel pk 或 `null`）。
   助手轮按本轮任务复杂度选档：<0.4 → small、0.4-0.7 → medium、>0.7 → large；
@@ -457,7 +458,7 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 
 #### POST /api/agent-configs/{id}/clone/
 克隆配方为私有副本（`is_template=False`，归属当前用户）→ `201` 新 AgentConfig
-- 克隆前校验源配方全部模型引用（含降级链与助手字段）对当前用户可用；缺失/非法 id、非列表降级链、不支持工具调用的助手模型同样 `400`（`msg` 指明「源配方包含当前用户不可用的模型：…」），不创建副本。
+- 克隆前校验源配方全部模型引用（含降级链与助手字段）对当前用户可用；缺失/非法 id、非列表降级链、槽位或降级链类型不匹配、不支持工具调用的助手模型同样 `400`（`msg` 指明「源配方包含当前用户不可用的模型：…」），不创建副本。
 
 ---
 
@@ -535,6 +536,12 @@ Provider 健康看板：
 
 ### GET /api/ai-gateway/adapters/
 可选适配器列表：`{ count, adapters: [ { "adapter_type": "deepseek", "label": "DeepSeek 深度求索" } ] }`
+
+### 能力优先路由（2026-12-03 P0）
+- 候选模型按 `AIModel.model_type` 匹配请求能力（`LLM` / `CHAT` → `LLM`，其余同名），`AIProvider.provider_type` 仅作默认值/展示，不参与候选过滤；同一 provider 可承载多模态模型。
+- 全局降级（方案 B）只选与请求能力一致的 active 模型；provider 下没有匹配模型时直接跳过，**不再回退任意 active 模型**。
+- 主模型 / 配方 failover 中类型不匹配的旧数据：运行期跳过并记录 `model_capability_rejected`（含 `provider_id` / `model` / `requested_type` / `actual_type`），不调用该模型、不写 `CostRecord`。
+- 候选链为空：抛 `AIGatewayError`，消息以 `no_model_for_capability:` 开头，携带请求能力与当前启用模型分布（如 `LLM=2, IMAGE=1`）；不发起适配器调用、不产生 `CostRecord`。
 
 #### SmartCache 模型响应缓存（Phase 3.3，开关 `ENABLE_SMART_CACHE` 默认关闭）
 - **只缓存纯文本对话（CHAT）**：LLM/CHAT 可重放；IMAGE/TTS/VIDEO 受理即计费不可缓存。

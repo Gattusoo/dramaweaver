@@ -4,7 +4,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from apps.ai_gateway.credentials import is_model_usable_for_user
-from apps.ai_gateway.models import AIModel
+from apps.ai_gateway.models import AIModel, ModelType
 from apps.ai_gateway.router import supports_tools
 from apps.ai_gateway.serializers import AIModelSerializer
 
@@ -50,6 +50,10 @@ class AgentConfigSerializer(serializers.ModelSerializer):
     )
 
     def validate_assistant_model_id(self, model):
+        if model is not None and model.model_type != ModelType.LLM:
+            raise serializers.ValidationError(
+                f"创作助手模型的类型须为 LLM（当前 {model.display_name} 为 {model.model_type}）"
+            )
         if model is not None and not supports_tools(model):
             raise serializers.ValidationError("创作助手模型须支持工具调用（capabilities.supports_tools=true）")
         return model
@@ -78,6 +82,11 @@ class AgentConfigSerializer(serializers.ModelSerializer):
     def validate_assistant_failover(self, ids):
         ids = self._coerce_model_id_list(ids)
         found = {m.pk: m for m in AIModel.objects.filter(pk__in=ids)}
+        wrong_type = [found[i].display_name for i in ids if i in found and found[i].model_type != ModelType.LLM]
+        if wrong_type:
+            raise serializers.ValidationError(
+                f"以下模型类型不是 LLM（assistant_failover 要求 LLM）: {wrong_type}"
+            )
         bad = [i for i in ids if i not in found or not supports_tools(found[i])]
         if bad:
             raise serializers.ValidationError(f"以下模型不存在或不支持工具调用: {bad}")
@@ -128,24 +137,48 @@ class AgentConfigSerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError(f"{tier} 档{reason}")
         return value
 
-    # 模型引用字段（attrs 键为 source 名）：创建/更新时逐个做「当前用户可用」校验
-    _MODEL_SOURCE_FIELDS = (
-        "llm_model", "tts_model", "image_model", "video_model", "assistant_model",
-    )
-    _FAILOVER_FIELDS = (
-        "llm_failover", "tts_failover", "image_failover", "video_failover", "assistant_failover",
-    )
+    # 模型引用字段（attrs 键为 source 名）：创建/更新时逐个做「当前用户可用」与
+    # 「能力类型匹配」校验。类型是路由键（2026-12-03-backend-provider-model-capability）。
+    _MODEL_TYPE_BY_SOURCE = {
+        "llm_model": ModelType.LLM,
+        "tts_model": ModelType.TTS,
+        "image_model": ModelType.IMAGE,
+        "video_model": ModelType.VIDEO,
+        "assistant_model": ModelType.LLM,
+    }
+    _MODEL_SOURCE_FIELDS = tuple(_MODEL_TYPE_BY_SOURCE)
+    _FAILOVER_TYPE_BY_FIELD = {
+        "llm_failover": ModelType.LLM,
+        "tts_failover": ModelType.TTS,
+        "image_failover": ModelType.IMAGE,
+        "video_failover": ModelType.VIDEO,
+        "assistant_failover": ModelType.LLM,
+    }
+    _FAILOVER_FIELDS = tuple(_FAILOVER_TYPE_BY_FIELD)
 
     def _assert_model_usable(self, user, model, field_name):
         ok, reason = is_model_usable_for_user(user, model)
         if not ok:
             raise serializers.ValidationError({field_name: [reason]})
 
-    def validate(self, attrs):
-        """模型引用可用性：platform 模型人人可用；custom 模型须属主有启用凭证。
+    def _assert_model_type(self, model, expected, field_name):
+        if model.model_type != expected:
+            raise serializers.ValidationError({field_name: [
+                f"模型 {model.display_name}（{model.model_name}）类型为 {model.model_type}，"
+                f"不能用于 {field_name}（要求 {expected}）"
+            ]})
 
-        覆盖主模型五字段与四条降级链；越权/缺凭证的引用在配置层直接拒绝，
-        避免运行期被凭证链静默剔除造成「配置成功但不可用」。"""
+    def validate(self, attrs):
+        """模型引用校验：能力类型匹配 + 当前用户可用。
+
+        类型校验：llm/assistant 槽位须为 LLM，image/tts/video 槽位与各 failover 项
+        须与槽位能力一致；不匹配返回 400 字段级错误，防止图像模型被配成 LLM。
+        可用性：platform 模型人人可用；custom 模型须属主有启用凭证。
+        覆盖主模型五字段与五条降级链；越权/缺凭证的引用在配置层直接拒绝，
+        避免运行期被凭证链静默剔除造成「配置成功但不可用」。
+
+        PATCH 只收到本次提交的字段（attrs），历史错误数据不阻塞无关字段更新；
+        运行期路由仍会跳过错误类型候选。"""
         request = self.context.get("request")
         user = getattr(request, "user", None)
         if user is None or not user.is_authenticated:
@@ -155,6 +188,7 @@ class AgentConfigSerializer(serializers.ModelSerializer):
             model = attrs.get(source)
             if model is not None:
                 self._assert_model_usable(user, model, source + "_id")
+                self._assert_model_type(model, self._MODEL_TYPE_BY_SOURCE[source], source + "_id")
 
         for field_name in self._FAILOVER_FIELDS:
             ids = attrs.get(field_name)
@@ -178,8 +212,10 @@ class AgentConfigSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {field_name: [f"以下模型不存在: {missing}"]}
                 )
+            expected_type = self._FAILOVER_TYPE_BY_FIELD[field_name]
             for mid in ids:
                 self._assert_model_usable(user, found[mid], field_name)
+                self._assert_model_type(found[mid], expected_type, field_name)
         return attrs
 
     def update(self, instance, validated_data):

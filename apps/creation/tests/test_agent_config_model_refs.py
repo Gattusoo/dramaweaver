@@ -278,6 +278,21 @@ class AgentConfigCloneModelReferenceTests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content)
         self.assertEqual(AgentConfig.objects.filter(created_by=self.bob).count(), 0)
 
+    def test_clone_rejects_wrong_type_main_model(self):
+        """克隆不能把 llm_model 为 IMAGE 的错类型历史数据复制成新副本。"""
+        image_model = _mk_model(
+            self.platform_provider, "img-1", "Img-1", model_type="IMAGE",
+        )
+        template = AgentConfig.objects.create(
+            name="错类型模板", llm_model=image_model, is_template=True,
+            created_by=self.alice,
+        )
+        resp = self.client_bob.post(
+            f"/api/agent-configs/{template.pk}/clone/", {}, format="json"
+        )
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertEqual(AgentConfig.objects.filter(created_by=self.bob).count(), 0)
+
 
 class AgentConfigAssistantModelsTests(TestCase):
     """2026-11-24：assistant_models 三档写入/回显/校验。"""
@@ -396,3 +411,96 @@ class AgentConfigAssistantModelsTests(TestCase):
         resp = self._patch({"name": "改名"})
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(resp.json()["data"]["assistant_models"], tiers)
+
+
+class AgentConfigModelTypeValidationTests(TestCase):
+    """P0：配方模型槽位与降级链的能力类型校验（2026-12-03-backend-provider-model-capability）。"""
+
+    def setUp(self):
+        self.alice = _mk_user("alice")
+        self.client_alice = APIClient()
+        self.client_alice.force_authenticate(self.alice)
+
+        self.provider = _mk_provider(
+            "Platform", visibility=ProviderVisibility.PLATFORM,
+        )
+        self.llm = _mk_model(self.provider, "gpt-4", "GPT-4")
+        self.image = _mk_model(self.provider, "img-1", "Img-1", model_type="IMAGE")
+        self.tts = _mk_model(self.provider, "tts-1", "TTS-1", model_type="TTS")
+        self.video = _mk_model(self.provider, "vid-1", "Vid-1", model_type="VIDEO")
+
+    def _post(self, payload):
+        return self.client_alice.post("/api/agent-configs/", payload, format="json")
+
+    def _patch(self, config, payload):
+        return self.client_alice.patch(
+            f"/api/agent-configs/{config.pk}/", payload, format="json",
+        )
+
+    def test_wrong_type_slot_rejected_with_field_error(self):
+        cases = [
+            ("llm_model_id", self.image),
+            ("assistant_model_id", self.image),
+            ("image_model_id", self.llm),
+            ("tts_model_id", self.llm),
+            ("video_model_id", self.llm),
+        ]
+        for field, model in cases:
+            with self.subTest(field=field):
+                resp = self._post({"name": "配方", field: model.pk})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                errors = _errors_of(resp)
+                self.assertIn(field, errors)
+                self.assertIn("类型", str(errors[field]))
+
+    def test_wrong_type_failover_item_rejected_with_field_error(self):
+        cases = [
+            ("llm_failover", self.image),
+            ("assistant_failover", self.image),
+            ("image_failover", self.llm),
+            ("tts_failover", self.llm),
+            ("video_failover", self.llm),
+        ]
+        for field, model in cases:
+            with self.subTest(field=field):
+                resp = self._post({"name": "配方", field: [model.pk]})
+                self.assertEqual(resp.status_code, 400, resp.content)
+                errors = _errors_of(resp)
+                self.assertIn(field, errors)
+                self.assertIn("LLM" if field in ("llm_failover", "assistant_failover") else "类型",
+                              str(errors[field]))
+
+    def test_correct_types_accepted(self):
+        resp = self._post({
+            "name": "配方",
+            "llm_model_id": self.llm.pk,
+            "assistant_model_id": self.llm.pk,
+            "image_model_id": self.image.pk,
+            "tts_model_id": self.tts.pk,
+            "video_model_id": self.video.pk,
+            "llm_failover": [self.llm.pk],
+            "assistant_failover": [self.llm.pk],
+            "image_failover": [self.image.pk],
+            "tts_failover": [self.tts.pk],
+            "video_failover": [self.video.pk],
+        })
+        self.assertEqual(resp.status_code, 201, resp.content)
+
+    def test_patch_unrelated_field_not_blocked_by_legacy_bad_type(self):
+        """历史错误数据（llm_model 为 IMAGE）不阻塞无关字段 PATCH，读路径保持宽容。"""
+        legacy = AgentConfig.objects.create(
+            name="旧数据", llm_model=self.image, created_by=self.alice,
+        )
+        resp = self._patch(legacy, {"description": "只改描述"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+        resp = self.client_alice.get(f"/api/agent-configs/{legacy.pk}/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def test_patch_submitted_wrong_type_rejected(self):
+        config = AgentConfig.objects.create(
+            name="配方", llm_model=self.llm, created_by=self.alice,
+        )
+        resp = self._patch(config, {"llm_model_id": self.image.pk})
+        self.assertEqual(resp.status_code, 400, resp.content)
+        self.assertIn("llm_model_id", _errors_of(resp))

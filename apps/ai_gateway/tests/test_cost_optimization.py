@@ -36,7 +36,8 @@ def _config(owner, tiers=None):
 
 def _llm(provider, name, model_name="m", supports_tools=True):
     return AIModel.objects.create(
-        provider=provider, model_name=model_name, is_active=True,
+        provider=provider, model_name=model_name, display_name=name,
+        model_type="LLM", is_active=True,
         capabilities={"supports_tools": supports_tools})
 
 

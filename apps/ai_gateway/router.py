@@ -7,10 +7,19 @@
 
 A+B 降级链：
 - 方案 A：AgentConfig 配方级 failover（按数组顺序）
-- 方案 B：failover 为空 -> 同 type 的 active AIProvider 按 priority 排序
+- 方案 B：failover 为空 -> active AIProvider 按 priority 排序，按能力选模型
 - 均跳过已尝试 + 熔断中的 provider
+
+能力优先路由（2026-12-03-backend-provider-model-capability）：
+- 候选匹配键是 AIModel.model_type（LLM/CHAT 共用 LLM），不是 provider_type；
+- 没有同能力模型的 provider 直接跳过，SHALL NOT 回退任意 active 模型。
 """
+import logging
+from collections import Counter
+
 from .models import AIModel, AIProvider, ModelType, ProviderType
+
+logger = logging.getLogger(__name__)
 
 # provider_type -> (主模型 FK 字段, failover 字段)
 _PROVIDER_FIELDS = {
@@ -19,6 +28,38 @@ _PROVIDER_FIELDS = {
     "IMAGE": ("image_model", "image_failover", ModelType.IMAGE),
     "VIDEO": ("video_model", "video_failover", ModelType.VIDEO),
 }
+
+
+def model_type_for(provider_type):
+    """请求能力 -> AIModel.model_type；CHAT 与 LLM 共用 LLM 模型。"""
+    return ModelType.LLM if provider_type in ("LLM", "CHAT") else provider_type
+
+
+def model_matches_capability(model, provider_type):
+    """候选模型是否满足请求能力（能力优先路由的唯一匹配键）。"""
+    return model is not None and model.model_type == model_type_for(provider_type)
+
+
+def _reject_capability(model, provider, provider_type):
+    """记录类型不匹配候选被跳过的结构化事件（供运行日志/审计定位错标数据）。"""
+    logger.warning(
+        "model_capability_rejected provider_id=%s model=%s requested_type=%s actual_type=%s",
+        getattr(provider, "pk", None),
+        getattr(model, "model_name", None),
+        model_type_for(provider_type),
+        getattr(model, "model_type", None),
+    )
+
+
+def available_model_summary():
+    """启用模型按类型分组的摘要，用于 no_model_for_capability 错误消息。"""
+    rows = AIModel.objects.filter(
+        is_active=True, provider__is_active=True
+    ).values_list("model_type", flat=True)
+    counts = Counter(rows)
+    if not counts:
+        return "无"
+    return ", ".join(f"{model_type}={count}" for model_type, count in sorted(counts.items()))
 
 
 def get_primary_model(agent_config, provider_type):
@@ -40,40 +81,46 @@ def resolve_failover_models(agent_config, provider_type):
 
 
 def global_fallback(provider_type, user=None):
-    """方案 B：同 type 的 active provider 按 priority 排序，各取其一个模型。
+    """方案 B：能力优先的全局降级链。
+
+    按 priority 遍历所有 active provider（provider_type 不再作为过滤条件）；
+    每个 provider 只取 `model_type` 与请求能力一致的 active 模型。没有匹配
+    模型时跳过该 provider，SHALL NOT 回退任意 active 模型（防止图像/语音
+    模型被误当 LLM 调用）。
 
     user 提供时跳过属主无凭证的 custom 节点（决策 3/9）；user=None 保持旧行为（不校验凭证）。
     """
     from .credentials import resolve_credential
     from .models import ProviderVisibility
 
-    providers = AIProvider.objects.filter(
-        provider_type=provider_type, is_active=True
-    ).order_by("priority")
+    requested_type = model_type_for(provider_type)
+    providers = AIProvider.objects.filter(is_active=True).order_by("priority", "id")
     chain = []
     for provider in providers:
+        model = AIModel.objects.filter(
+            provider=provider, is_active=True, model_type=requested_type
+        ).order_by("id").first()
+        if model is None:
+            continue
         # custom 节点必须有 user 且 user 有凭证才参与降级
         if provider.visibility == ProviderVisibility.CUSTOM:
             if user is None or resolve_credential(user, provider) is None:
                 continue
-        model = AIModel.objects.filter(
-            provider=provider, is_active=True, model_type=provider_type
-        ).first()
-        if model is None:
-            model = AIModel.objects.filter(provider=provider, is_active=True).first()
-        if model is not None:
-            chain.append((model, provider))
+        chain.append((model, provider))
     return chain
 
 
 def build_candidate_chain(agent_config, provider_type, breaker=None, tried_providers=None, user=None):
-    """构建有序候选列表 [(AIModel, AIProvider)]，跳过熔断 OPEN、已尝试与无凭证的 custom 节点。
+    """构建有序候选列表 [(AIModel, AIProvider)]，跳过类型不匹配、熔断 OPEN、已尝试与无凭证的 custom 节点。
 
+    类型不匹配的主模型/配方 failover 候选会被跳过并记录 `model_capability_rejected`，
+    避免旧错标数据被当作请求能力调用。
     user 提供时，custom 节点需 user 有启用凭证（决策 3/9）；user=None 保持旧行为。
     """
     from .credentials import resolve_credential
     from .models import ProviderVisibility
 
+    requested_type = model_type_for(provider_type)
     tried = set(tried_providers or [])
     candidates = []
 
@@ -82,6 +129,10 @@ def build_candidate_chain(agent_config, provider_type, breaker=None, tried_provi
             return
         # 管理员停用的模型/provider 不参与路由（含主模型与配方 failover）
         if not model.is_active or not provider.is_active:
+            return
+        # 能力优先：模型类型必须与请求能力一致
+        if model.model_type != requested_type:
+            _reject_capability(model, provider, provider_type)
             return
         if provider.pk in tried:
             return
@@ -148,7 +199,13 @@ def build_vision_chain(agent_config, breaker=None, user=None):
     ordered += global_fallback(ProviderType.LLM, user=user)
     out = []
     for model, provider in ordered:
-        if not (model and provider and model.is_active and provider.is_active and supports_vision(model)):
+        if not (model and provider and model.is_active and provider.is_active):
+            continue
+        # 能力优先：视觉链只接受 LLM（旧 assistant_model 错标数据不进入调用）
+        if not model_matches_capability(model, ProviderType.LLM):
+            _reject_capability(model, provider, ProviderType.LLM)
+            continue
+        if not supports_vision(model):
             continue
         if provider.visibility == ProviderVisibility.CUSTOM:
             if user is None or resolve_credential(user, provider) is None:
@@ -178,7 +235,13 @@ def build_chat_chain(agent_config, breaker=None, user=None):
     ordered += global_fallback(ProviderType.LLM, user=user)
     out = []
     for model, provider in ordered:
-        if not (model and provider and model.is_active and provider.is_active and supports_tools(model)):
+        if not (model and provider and model.is_active and provider.is_active):
+            continue
+        # 能力优先：助手链只接受 LLM（旧 assistant_model 错标数据不进入调用）
+        if not model_matches_capability(model, ProviderType.LLM):
+            _reject_capability(model, provider, ProviderType.LLM)
+            continue
+        if not supports_tools(model):
             continue
         if provider.visibility == ProviderVisibility.CUSTOM:
             if user is None or resolve_credential(user, provider) is None:
@@ -210,7 +273,7 @@ def select_model_for_task(agent_config, complexity, *, supports_tool_calls=True)
         return None
     from .models import AIModel
     model = AIModel.objects.select_related("provider").filter(
-        pk=pk, is_active=True, provider__is_active=True).first()
+        pk=pk, is_active=True, provider__is_active=True, model_type=ModelType.LLM).first()
     if model is None:
         return None
     if supports_tool_calls and not supports_tools(model):

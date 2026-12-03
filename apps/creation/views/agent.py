@@ -7,7 +7,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.ai_gateway.credentials import is_model_usable_for_user
-from apps.ai_gateway.models import AIModel
+from apps.ai_gateway.models import AIModel, ModelType
 from apps.ai_gateway.router import supports_tools
 from apps.core.system.permissions import is_platform_admin
 
@@ -154,6 +154,30 @@ class AgentConfigViewSet(viewsets.ModelViewSet):
             if mid not in known:
                 invalid.append(f"模型 {mid} 不存在")
 
+        # 能力类型：克隆不能把错类型槽位复制成写路径无法再编辑的副本
+        for field_name, model, expected in (
+            ("llm_model", src.llm_model, ModelType.LLM),
+            ("tts_model", src.tts_model, ModelType.TTS),
+            ("image_model", src.image_model, ModelType.IMAGE),
+            ("video_model", src.video_model, ModelType.VIDEO),
+        ):
+            if model is not None and model.model_type != expected:
+                invalid.append(
+                    f"{field_name} 模型 {model.display_name} 类型为 {model.model_type}，要求 {expected}"
+                )
+        for field_name, expected in (
+            ("llm_failover", ModelType.LLM),
+            ("tts_failover", ModelType.TTS),
+            ("image_failover", ModelType.IMAGE),
+            ("video_failover", ModelType.VIDEO),
+        ):
+            for mid in chains.get(field_name, []):
+                model = known.get(mid)
+                if model is not None and model.model_type != expected:
+                    invalid.append(
+                        f"{field_name} 模型 {model.display_name} 类型为 {model.model_type}，要求 {expected}"
+                    )
+
         # 助手字段写侧不变量：assistant_model/assistant_failover 须支持工具调用；
         # assistant_models 只要求 LLM（small 档允许无工具，供压缩摘要）。
         if src.assistant_model is not None and (
@@ -173,7 +197,9 @@ class AgentConfigViewSet(viewsets.ModelViewSet):
                 invalid.append(f"assistant_models.{tier} 须支持工具调用")
         for mid in chains.get("assistant_failover", []):
             model = known.get(mid)
-            if model is not None and not supports_tools(model):
+            if model is not None and model.model_type != ModelType.LLM:
+                invalid.append(f"助手降级模型 {model.display_name} 须为 LLM")
+            elif model is not None and not supports_tools(model):
                 invalid.append(
                     f"助手降级模型 {model.display_name} 不支持工具调用"
                 )
