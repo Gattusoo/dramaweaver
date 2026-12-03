@@ -2,11 +2,12 @@
 
 ### Requirement: AIModel CRUD
 
-系统 SHALL 提供 AIModel 的 CRUD API（/api/ai-models/），仅 admin 角色可操作。创建时关联 AIProvider，提供 model_name、display_name、model_type、adapter_type（可选，空表示继承 provider）、capabilities、cost_config。
+系统 SHALL 提供 AIModel 的 CRUD API（/api/ai-models/），仅 admin 角色可操作。创建时关联 AIProvider，提供 model_name、display_name、model_type、api_protocol（可选，空表示继承 provider）、capabilities、cost_config。
 
 - `(provider, model_name)` SHALL 唯一；应用层校验与数据库唯一约束同时生效。
 - `model_type` SHALL 属于 `LLM / IMAGE / TTS / VIDEO`；该字段是路由能力键，SHALL NOT 仅作为展示字段。
-- `adapter_type` 可空；非空时 SHALL 属于系统支持的适配器集合；解析时优先于 `AIProvider.adapter_type`。
+- `api_protocol` 可空；非空时 SHALL 属于系统支持的协议集合且与 `model_type` 的能力族匹配；解析时优先于 `AIProvider.api_protocol`。兼容字段 `adapter_type` SHALL 可写但归一为 `api_protocol`（弃用提示），读取 SHALL 回显两者；两者归一后冲突返回 400 `protocol_conflict`。
+- `capabilities.parameters` 若存在 SHALL 满足参数契约结构（见 ADDED「模型参数契约」）；非法结构返回 400。
 - 删除模型前 SHALL 检查 `AgentConfig` 的 `llm_model` / `tts_model` / `image_model` / `video_model` / `assistant_model`、四个 `*_failover`、`assistant_failover` 与 `assistant_models` 三档中的引用；存在引用 SHALL 返回 409 `model_in_use`，响应带 `references: [{config_id, config_name, field}]`，SHALL NOT 依赖 `SET_NULL` 静默清空配方。
 - 提供 `POST /api/ai-models/bulk/`：请求 `{ids, action}`，`action ∈ enable | disable | delete`；`enable` / `disable` 幂等；`delete` 对每一项复用引用检查，返回 `deleted` 与 `blocked` 清单，任一项被阻止不影响其他项。
 
@@ -72,3 +73,89 @@
 
 - **WHEN** 客户端 GET 供应商模型发现
 - **THEN** `existing` 返回已导入模型的 `model_name / model_type / is_active`，供前端按模态分组
+
+### Requirement: 协议优先的供应商与模型配置
+
+系统 SHALL 区分**协议**（线协议）与**厂商**（provider 连接）：适配器 SHALL 按协议注册，SHALL NOT 为每个 OpenAI 兼容厂商新增适配器类或厂商别名。支持的协议 SHALL 至少包含 `openai_chat`、`openai_responses`、`anthropic_messages`、`openai_images`、`openai_audio_speech`，以及线协议不同的 `comfyui_workflow`、`bfl_async`、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`、`kling_async`、`hailuo_async`。
+
+`AIProvider.api_protocol` SHALL 表示默认协议；`AIModel.api_protocol` SHALL 可覆盖。协议解析顺序 SHALL 为 `model.api_protocol` → `provider.api_protocol` → 兼容 `adapter_type` 别名 → 按请求能力默认。协议 SHALL 与请求能力族匹配（LLM/IMAGE/TTS/VIDEO），不匹配 SHALL 返回/抛出 `protocol_capability_mismatch`，SHALL NOT 发起调用。`adapter_type` 的既有厂商值 SHALL 继续可读可写并归一为协议（旧客户端不破坏），SHALL NOT 要求数据迁移；新增 OpenAI 兼容厂商 SHALL 只需创建 provider 与 AIModel，不得新增厂商专属别名。
+
+#### Scenario: 同一协议服务多个厂商
+
+- **WHEN** DeepSeek、Qwen、OpenRouter 三个 provider 均配置 `api_protocol="openai_chat"`
+- **THEN** 它们共用 `openai_chat` 协议实现；新增同类厂商不新增适配器代码，仅新增 provider/model 数据
+
+#### Scenario: 聚合供应商按模型覆盖协议
+
+- **WHEN** 一个 provider 的 `api_protocol="openai_chat"`，其下 IMAGE 模型 `api_protocol="openai_images"`、TTS 模型 `api_protocol="openai_audio_speech"`
+- **THEN** 各模型调用使用自己的协议；未覆盖的 LLM 模型继承 provider 默认
+
+#### Scenario: 旧 adapter_type 自动归一
+
+- **WHEN** 存量 provider `adapter_type="deepseek"`、`api_protocol` 为空，调用 LLM
+- **THEN** 解析为 `openai_chat`，调用行为与现状一致；读取仍回显原 `adapter_type`
+
+#### Scenario: 协议与能力不匹配
+
+- **WHEN** 某 IMAGE 模型配置 `api_protocol="openai_chat"` 并触发图像生成
+- **THEN** 返回/抛出 `protocol_capability_mismatch`，不发起上游调用、不产生 CostRecord
+
+#### Scenario: 协议冲突
+
+- **WHEN** 写请求同时提交 `api_protocol="openai_responses"` 与 `adapter_type="deepseek"`（归一为 `openai_chat`）
+- **THEN** 返回 400 `protocol_conflict`，不写入
+
+#### Scenario: 适配器目录按协议展示
+
+- **WHEN** 客户端 GET 适配器/协议目录端点
+- **THEN** 返回按能力族分组的协议列表（协议标识 + 展示名）；厂商名不再作为可选项
+
+### Requirement: 模型参数契约（capabilities.parameters）
+
+系统 SHALL 在 `AIModel.capabilities` 中支持可选的 `parameters` 子对象，作为该模型可接受的调用参数契约。结构 SHALL 为：
+
+```json
+{
+  "schema_version": 1,
+  "source": "upstream | static | manual",
+  "strict": true,
+  "fetched_at": "ISO-8601",
+  "input_modalities": ["text", "image"],
+  "output_modalities": ["text", "speech"],
+  "limits": {"context_window": 128000, "max_output_tokens": 16384},
+  "fields": {
+    "<param>": {"type": "enum | integer | number | boolean | string | any", "values": [], "min": 0, "max": 0, "default": null, "required": false}
+  }
+}
+```
+
+`fields` 的键 SHALL 使用 Gateway 规范名（TTS 声线为 `voice_id`、格式为 `response_format`；IMAGE 为 `size/aspect_ratio/n/quality/style/seed`；VIDEO 为 `duration/aspect_ratio/mode/prompt/last_frame_image`；LLM 为 `temperature/max_tokens/top_p/response_format/tools` 等），协议适配器 SHALL 负责映射到各自线名。
+
+发现接口 SHALL 按协议从上游显式元数据映射：`openai_chat`/`openai_responses` 的 `supported_parameters`、`architecture.input_modalities/output_modalities`、`context_length`、`top_provider.max_completion_tokens`；`openai_audio_speech` 的 OpenRouter `/audio/speech/models` 中 `output_modalities[].supported_parameters`（`voice` → `voice_id`）。上游缺失字段 SHALL NOT 猜测；无法解析时 `parameters` 缺席。静态目录 SHALL 仅为官方文档可核实的模型声明参数，未知/自定义模型保持缺席。
+
+`strict=true` SHALL 表示契约为权威：运行时仅下发 `fields` 声明的可协商参数；`strict=false` 或 `parameters` 缺席 SHALL 保持既有调用行为。导入模型 SHALL 保留发现结果中的 `capabilities.parameters`，已存在模型 SHALL NOT 被覆盖。管理员 PATCH `capabilities` SHALL 可写入 `source=manual` 的契约；`parameters` 非对象、`schema_version≠1`、`fields` 非对象或字段描述非法时 SHALL 返回 400。
+
+#### Scenario: OpenRouter LLM 参数映射
+
+- **WHEN** 发现结果包含 `supported_parameters=["temperature","tools","response_format"]`、`context_length=128000`、`architecture.input_modalities=["text","image"]`
+- **THEN** 模型 `capabilities.parameters.fields` 含对应字段（类型 `any`）、`limits.context_window=128000`；`supports_tools=true`、`supports_vision=true`
+
+#### Scenario: OpenRouter TTS 参数映射
+
+- **WHEN** 发现 HeyGen `heygen-voice-1-turbo`，其 `output_modalities[].supported_parameters` 声明 24 个 voice 值与 `response_format=["pcm"]`
+- **THEN** 导入后 `parameters.fields.voice_id.values` 为这 24 个值（上游 `voice` 映射为 `voice_id`）、`response_format.values=["pcm"]`，不含未声明的 `speed`
+
+#### Scenario: 上游缺参数不猜测
+
+- **WHEN** 上游 `/models` 只返回模型 id，无 `supported_parameters`/architecture
+- **THEN** 发现结果不写 `parameters`，`capabilities` 不凭空生成参数；调用沿用旧行为
+
+#### Scenario: 导入保留契约
+
+- **WHEN** 客户端显式导入一个带 `capabilities.parameters` 的 TTS 模型
+- **THEN** AIModel.capabilities 保留该契约；再次导入同名模型跳过且不覆盖已有契约
+
+#### Scenario: 非法手工契约被拒
+
+- **WHEN** admin PATCH `capabilities={"parameters":{"schema_version":2,"fields":[]}}`
+- **THEN** 返回 400 字段级错误，不写入

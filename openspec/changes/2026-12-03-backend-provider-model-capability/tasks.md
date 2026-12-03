@@ -1,6 +1,7 @@
-# Tasks: 供应商模型能力分型与生命周期
+# Tasks: 供应商模型能力分型、协议适配与生命周期
 
-> P0 先止住错误路由（不改 schema）；P1/P2/P3 再补契约、生命周期与多模态适配。
+> P0 先止住错误路由（不改 schema）；P1/P2 补发现/导入与生命周期；
+> P3 改为协议优先的适配器（不再按厂商分型）；P4 补全模态参数契约与运行时协商。
 > 完成定义按 CLAUDE.md R3：`quality_gate --runtime` 0 error、`check`、`makemigrations --check`、
 > `openspec validate --all --strict`、全量 `manage.py test apps` 至少一次 exit 0。
 > 前端模型选择/管理界面在 `shortplayweb` 另立 change，本仓不代写。
@@ -31,31 +32,33 @@
 
 ## 3. 生命周期（P2）
 
-- [ ] 3.1 `AIModel` 新增 `adapter_type`（blank，默认空）字段；新迁移；序列化器暴露并校验合法 adapter
+- [ ] 3.1 `AIProvider` 新增 `api_protocol`、`AIModel` 新增 `api_protocol`（均可空，默认继承）；新迁移；序列化器暴露并校验协议合法
 - [ ] 3.2 新迁移增加 `UniqueConstraint(provider, model_name)`；迁移前审计重复项，失败时输出清单与处理建议（不改名、不自动合并）
 - [ ] 3.3 `AIModelViewSet.destroy` 引用检查：AgentConfig 五个模型 FK、四个 failover、assistant_failover、assistant_models；被引用返回 409 `model_in_use` + `references`
 - [ ] 3.4 `POST /api/ai-models/bulk/`：`{ids, action: enable|disable|delete}`；enable/disable 幂等；delete 逐项保护并返回 `deleted/blocked`
 - [ ] 3.5 序列化器/模型层同时做 `(provider, model_name)` 应用级唯一校验，数据库约束兜底
 - [ ] 3.6 测试：唯一约束、删除被引用 409、批量启停/删除、未引用可删、disable 不影响引用
-- [ ] 3.7 `audit_model_capabilities` 管理命令：类型错标、重复名、被引用、非法 adapter；`--provider` / `--json`；只读
+- [ ] 3.7 `audit_model_capabilities` 管理命令：类型错标、重复名、被引用、非法协议（含旧别名无法归一的）；`--provider` / `--json`；只读
 - [ ] 3.8 `docs/API.md` 更新删除保护、批量端点、审计命令
 
-## 4. 多模态适配器与 provider 测试（P3）
+## 4. 协议优先的适配器与 provider 测试（P3）
 
-- [ ] 4.1 `build_adapter(provider, model=None)`：解析顺序 `model.adapter_type` → `provider.adapter_type` → 按请求能力默认
-- [ ] 4.2 `AIGateway._try_provider` 传 `model` 给 `adapter_factory`；兼容只接受单参的测试 fake（必要时适配层）
-- [ ] 4.3 `provider_test` 接受 `model_id`；未指定时只选 `model_type=provider.provider_type` 的 active 模型；响应回显 `model_id/model_name/model_type`
-- [ ] 4.4 `provider_test` 无匹配返回明确 `no_model_for_provider_type`；供应商 `model_not_found` 映射为可读分类，不泄露响应体
-- [ ] 4.5 测试：同一 provider 下 LLM/IMAGE 模型分别走各自 adapter；model 覆盖优先；provider test 指定/默认/无匹配
-- [ ] 4.6 用混合模态 fake 端点做纵向 smoke：发现 → 显式导入 → 配方引用 → 调用断言 adapter 正确
+- [ ] 4.1 协议注册表：`PROTOCOLS`（openai_chat / openai_responses / anthropic_messages / openai_images / openai_audio_speech / comfyui_workflow / bfl_async / azure_speech / cosyvoice_http / edge_speech / minimax_t2a / kling_async / hailuo_async）+ `PROTOCOL_ALIASES`（旧 `adapter_type` 厂商名 → 协议）；删除“新增厂商即新增别名”的路径
+- [ ] 4.2 `build_adapter(provider, model=None)`：解析顺序 `model.api_protocol` → `provider.api_protocol` → 旧 `adapter_type` 别名 → 按请求能力默认；协议与请求能力不匹配抛 `protocol_capability_mismatch`
+- [ ] 4.3 `AIGateway._try_provider` 传 `model` 给 `adapter_factory`；兼容只接受单参的测试 fake（必要时适配层）
+- [ ] 4.4 `provider_test` 接受 `model_id`；未指定时只选 `model_type=provider.provider_type` 的 active 模型；响应回显 `model_id/model_name/model_type/api_protocol`；无匹配返回 `no_model_for_provider_type`
+- [ ] 4.5 新增 `OpenAIResponsesLLMAdapter`：generate（input/instructions/max_output_tokens/text.format/output_text/usage）、chat+tools（content-block ↔ function_call/function_call_output）、错误 envelope；流式可后置
+- [ ] 4.6 序列化器/视图：`api_protocol` 可写；`adapter_type` 可写但归一为 `api_protocol`（弃用提示），读取回显两者；两者冲突返回 400 `protocol_conflict`；`supported_adapters` 端点增加协议分组
+- [ ] 4.7 测试：同一 `openai_chat` 服务多个厂商零新增代码；聚合 provider 同 base_url 下 LLM/TTS/IMAGE 走不同协议；旧别名归一；非法/不匹配协议报错；Responses fake 端点
+- [ ] 4.8 用混合模态 fake 端点做纵向 smoke：发现 → 显式导入 → 配方引用 → 调用断言协议正确
 
 ## 5. 迁移、兼容与文档（P2/P3）
 
 - [ ] 5.1 迁移在 SQLite/local 与 shared 配置下均可应用；`makemigrations --check` 干净
 - [ ] 5.2 审计现有开发库：Agnes provider 的图像/视频模型、遗留 `m`、重复名；输出报告供人工处置
 - [ ] 5.3 兼容检查：旧 `model_names` 导入仍可用；旧错标数据运行时被跳过；无新增 CostRecord
-- [ ] 5.4 `docs/API.md`：能力优先路由、发现/导入、test、批量、删除保护、错误码
-- [ ] 5.5 `docs/harness/decision-log.md`：新增“能力优先路由”决策；记录“按供应商拆分模态”被拒绝的理由
+- [ ] 5.4 `docs/API.md`：能力优先路由、协议字段、发现/导入、test、批量、删除保护、参数契约、错误码
+- [ ] 5.5 `docs/harness/decision-log.md`：新增“能力优先路由”“协议优先适配器”决策；记录“按供应商/按厂商拆分”被拒绝的理由；参数契约而非逐模型硬编码
 - [ ] 5.6 相邻缺口登记：custom provider owner 自助发现/测试/导入（需 `resolve_api_key(request.user, provider)` 与权限扩展）另立 change
 
 ## 6. 测试与门禁
@@ -76,11 +79,28 @@
 - [ ] 7.1 模型选择按 `suggested_model_type`/`model_type` 分组；未识别类型必须由用户选择，不默认 LLM
 - [ ] 7.2 导入只提交显式选择；展示 `legacy_default_type` 警告
 - [ ] 7.3 批量启停/删除与 `model_in_use` 影响清单
-- [ ] 7.4 provider test 支持选择具体模型并显示测的是哪个模型
+- [ ] 7.4 provider test 支持选择具体模型并显示测的是哪个模型、哪种协议
 - [ ] 7.5 依赖后端契约；后端未完成前只做空态/禁用态
+- [ ] 7.6 协议选择/展示：按能力族分组展示 `api_protocol`，不再展示厂商 adapter 别名；旧数据回显 `adapter_type` 时给出迁移提示
+- [ ] 7.7 展示模型参数摘要（上下文/声线数/响应格式）；TTS 声线被替换时展示 `voice_substituted` 警告
+
+## 8. 模型参数契约与运行时协商（P4，全模态）
+
+- [ ] 8.1 新增 `apps/ai_gateway/parameters.py`：schema 结构校验、字段值校验、strict 协商、警告码（param_unsupported/param_invalid/param_defaulted/voice_substituted）；纯函数，无 DB
+- [ ] 8.2 `model_catalog.py`：LLM `/models` 映射 `supported_parameters`/`architecture.*`/`context_length`/`top_provider.max_completion_tokens`；保留 metadata 变更的 context/free/vision 键，不重复解析
+- [ ] 8.3 `model_catalog.py`：OpenRouter TTS `/audio/speech/models` 实时发现（voice→voice_id、response_format、input_modalities）；404/失败回退静态；TTS 类型建议
+- [ ] 8.4 `KNOWN_MODELS` 改为按**协议**分组，为可核实的 IMAGE/VIDEO/TTS 模型补 `capabilities.parameters`；未知/自定义模型保持缺席；不按名称猜
+- [ ] 8.5 导入/AIModel 序列化：保留 `parameters`；PATCH capabilities 校验结构（schema_version=1、fields 对象、strict 布尔、协议字段名）；非法 400
+- [ ] 8.6 gateway：调用前协商并回传 `_negotiation`；TTS 适配器协商模式只发声明字段；voice_id 替换逻辑
+- [ ] 8.7 TTS PCM→WAV 封装（RIFF 检测、默认 24kHz/mono/16-bit、可配置）；既有 ffprobe 校验通过
+- [ ] 8.8 创作链路：effective/warnings 落 Asset.metadata；`normalize_spec` 模型标识纳入契约摘要
+- [ ] 8.9 测试：契约映射/缺失/非法；协商裁剪/默认/替换；无契约兼容；PCM/WAV；指纹；fake OpenRouter TTS 纵向 smoke
+- [ ] 8.10 docs/API.md：parameters 结构、strict 语义、警告码、PCM 行为、真实环境待验项
+- [ ] 8.11 门禁：quality_gate --runtime、openspec validate --all --strict、全量测试；未真实验证项登记 owner/环境/截止
 
 ## 依赖与协调
 
 - `2026-12-03-backend-provider-model-metadata`：先完成并补 spec delta；本变更复用其 `capabilities` 映射，不重复 context/free/vision 透传。
 - 二者都修改 `model_catalog.py` 的 live 映射；按 metadata → capability 顺序提交。
+- 协议字段（3.1）先于协议注册表（4.1-4.3）与参数发现（8.2-8.4）；避免 `model_catalog.py` 被多次改写。
 - `2026-12-01-creator-mvp-flow` 不阻塞；其 `creation_models` 端点继续按 `capabilities.gen_params` 过滤。

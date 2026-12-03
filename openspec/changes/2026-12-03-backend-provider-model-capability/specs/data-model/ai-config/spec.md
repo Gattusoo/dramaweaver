@@ -1,10 +1,53 @@
 ## MODIFIED Requirements
 
+### Requirement: AIProvider 供应商实体
+
+系统 SHALL 支持 AIProvider 实体作为**连接与凭证目录**，记录 name（供应商名称）、provider_type（LLM / TTS / IMAGE / VIDEO，仅作为默认能力/展示提示）、api_protocol（调用协议标识，空表示按请求能力取默认）、adapter_type（**兼容字段，已弃用**，旧厂商别名只读解析到协议）、base_url（API 地址）、api_key_encrypted（平台 Key，可选）、visibility（platform / custom）、is_active、priority、rate_limit、timeout_seconds、retry_count。同一 provider_type 下允许多个 provider 存在，通过 priority 排序形成全局降级链。
+
+协议是**线协议**而非厂商：`openai_chat` / `openai_responses` / `anthropic_messages` / `openai_images` / `openai_audio_speech` / `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`。同一协议 SHALL 服务多个厂商；新增 OpenAI 兼容厂商 SHALL NOT 要求新增协议实现或厂商专属别名。`api_protocol` 与 `adapter_type` 同时提交且归一后不一致时 SHALL 返回 400 `protocol_conflict`。`adapter_type` 的既有厂商值（openai/deepseek/qwen/claude/.../custom_openai、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 继续可读并按别名解析，不要求数据迁移。
+
+平台供应商（visibility=platform）SHALL 仅由平台管理员配置，可携带平台 Key，可经白名单指向内网。自定义供应商（visibility=custom）SHALL 由已认证用户创建，SHALL NOT 携带平台 Key，SHALL 仅接受公网 HTTPS。用户自带 Key SHALL 存储于用户凭证表，SHALL NOT 存入本目录。
+
+#### Scenario: 创建 LLM 供应商
+
+- **WHEN** 管理员创建 AIProvider name="DeepSeek"、provider_type=LLM、api_protocol="openai_chat"、base_url="https://api.deepseek.com"、priority=1、visibility=platform
+- **THEN** AIProvider 记录创建成功，is_active 初始为 true，api_key_encrypted 加密存储平台 Key
+
+#### Scenario: 同一协议服务多个厂商
+
+- **WHEN** 管理员分别创建 DeepSeek、Qwen、OpenRouter 三个 provider，均配置 api_protocol="openai_chat"
+- **THEN** 三者共用同一个协议实现；新增同类厂商只需创建 provider 与模型，不新增适配器代码
+
+#### Scenario: 旧 adapter_type 兼容
+
+- **WHEN** 存量 provider 的 adapter_type="deepseek" 且 api_protocol 为空
+- **THEN** 解析层把 adapter_type 归一为 `openai_chat`，调用与发现行为不变；读取仍回显原 adapter_type
+
+#### Scenario: 协议冲突被拒
+
+- **WHEN** 请求同时提交 api_protocol="openai_responses" 与 adapter_type="deepseek"（归一为 openai_chat）
+- **THEN** 返回 400 `protocol_conflict`，不写入
+
+#### Scenario: 同类型多供应商降级排序
+
+- **WHEN** 系统存在 3 个 provider_type=LLM 的 AIProvider，priority 分别为 1（DeepSeek）、2（OpenAI）、3（Qwen）
+- **THEN** 全局降级链顺序为 DeepSeek → OpenAI → Qwen
+
+#### Scenario: 用户创建自定义供应商
+
+- **WHEN** 普通用户创建 visibility=custom、api_protocol="openai_chat"、base_url 为公网 HTTPS 的供应商
+- **THEN** 目录行创建成功，不携带平台 Key，仅创建者本人与平台管理员可见其配置
+
+#### Scenario: 内网服务仅平台管理员可配
+
+- **WHEN** 普通用户尝试创建 base_url 指向内网地址的自定义供应商
+- **THEN** 返回 400；内网服务（Ollama 等）只能由平台管理员经 visibility=platform 与白名单配置
+
 ### Requirement: AIModel 模型实体
 
-系统 SHALL 支持 AIModel 实体，关联 AIProvider，包含 model_name（供应商侧模型标识）、display_name（用户可见名称）、model_type（LLM / TTS / IMAGE / VIDEO）、adapter_type（可选的模型级适配器覆盖，空表示继承 provider）、capabilities（JSON：max_tokens / supported_voices / image_sizes / supports_reference / supports_tools / supports_vision 等）、cost_config（JSON：input_per_1k / output_per_1k / cost_per_image / cost_per_second）、is_active。一个 AIProvider 可关联多个 AIModel，且这些模型 SHALL 允许具有不同的 `model_type`；`AIProvider.provider_type` 仅作为默认值/历史提示，SHALL NOT 限制其下模型的类型。
+系统 SHALL 支持 AIModel 实体，关联 AIProvider，包含 model_name（供应商侧模型标识）、display_name（用户可见名称）、model_type（LLM / TTS / IMAGE / VIDEO）、api_protocol（可选的模型级协议覆盖，空表示继承 provider）、capabilities（JSON：max_tokens / supported_voices / image_sizes / supports_reference / supports_tools / supports_vision / parameters 等）、cost_config（JSON：input_per_1k / output_per_1k / cost_per_image / cost_per_second）、is_active。一个 AIProvider 可关联多个 AIModel，且这些模型 SHALL 允许具有不同的 `model_type` 与不同 `api_protocol`；`AIProvider.provider_type` 仅作为默认值/历史提示，SHALL NOT 限制其下模型的类型或协议。
 
-同一 provider 下 `model_name` SHALL 唯一；系统 SHALL 同时提供应用层校验与数据库唯一约束。
+同一 provider 下 `model_name` SHALL 唯一；系统 SHALL 同时提供应用层校验与数据库唯一约束。`capabilities.parameters` 为可选的模型参数契约（结构见 `ai-gateway/provider-management`），存在时其 `fields` 描述该模型可接受的调用参数。
 
 #### Scenario: 创建 LLM 模型
 
@@ -21,10 +64,15 @@
 - **WHEN** 一个聚合 provider 下同时创建 `model_type=LLM` 与 `model_type=IMAGE` 的模型
 - **THEN** 两条模型均保存成功；路由按各自 `model_type` 选择，provider_type 不限制模型类型
 
-#### Scenario: 模型级 adapter 覆盖
+#### Scenario: 模型级协议覆盖
 
-- **WHEN** provider.adapter_type="custom_openai"，某 IMAGE 模型 adapter_type="custom_openai_image"
-- **THEN** 该模型的调用使用模型级 adapter；其他模型继续继承 provider 默认
+- **WHEN** provider.api_protocol="openai_chat"，某 IMAGE 模型 api_protocol="openai_images"、TTS 模型 api_protocol="openai_audio_speech"
+- **THEN** 各模型调用使用自己的协议；未覆盖的模型继续继承 provider 默认协议
+
+#### Scenario: 模型参数契约
+
+- **WHEN** 某 TTS 模型 capabilities.parameters.fields 声明 voice_id 枚举与 response_format=["pcm"]
+- **THEN** 该模型保存成功；运行时按该契约协商参数，未知参数不下发
 
 #### Scenario: 重复模型名被拒
 
