@@ -5,6 +5,30 @@
 
 ---
 
+## 阅读索引（先读这里，不要整读）
+
+| 节 | 内容 | 何时读 |
+|---|---|---|
+| `## 0` / `## 0.1` / `## 0.2` | Base URL、认证、权限、响应格式、错误码、枚举速查 | 首次接入 / 前端适配 |
+| `## 1` | 认证 `/api/auth/` | 注册、登录、刷新 |
+| `## 2` | 短剧 `/api/plays/` | Play/Episode/Scene/Shot/Character |
+| `## 3` | 生产树资源（PlayScoped） | 生产树 |
+| `## 4` | 资产、依赖、素材库 | 资产 |
+| `## 5` | AI 配置 | AgentConfig/AIModel |
+| `## 6` | 运营记录 | TaskRecord/ReviewLog |
+| `## 7` | 字幕 | 字幕轨 |
+| `## 8` | 分发 | 渠道/发布 |
+| `## 9` | AI Gateway（仅 admin） | Provider/Model/凭证 |
+| `## 9.5` | 创作助手 `/api/assistant/`（最大节，约 660 行） | 会话/提案/审批/运行 |
+| `## 10` | 分析统计（仅 admin） | 成本/统计 |
+| `## 11` | 公开区（匿名只读） | 公开区 |
+| `## 12` / `## 13` / `附` | Django Admin、端到端示例、基础设施 | 管理/联调/部署 |
+
+> 读取协议：用 `grep -n "^## 9.5" docs/API.md` 定位后，用 Read 的 `offset`/`limit` 只读该节。
+> 精确行号也可查 `docs/engineering/repo-index.inventory.md` 的“文档章节索引”。
+
+---
+
 ## 0. 通用说明
 
 - **Base URL**：`http://<host>/api/`

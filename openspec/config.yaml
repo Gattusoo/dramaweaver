@@ -1,23 +1,35 @@
 schema: spec-driven
 
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+# Project context — shown to AI when creating artifacts.
+context: |
+  项目：DramaWeaver / ShortPlayGenerating —— 短剧（ShortPlay）AI 生成后端。
+  定位：本仓库是【后端】。前端在独立的 shortplayweb 仓库；不跨端编码、不静默删除对方任务，
+        跨端需求写到对方仓库的 OpenSpec。
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+  技术栈：Python >= 3.11 / Django >= 5.2 + DRF + SimpleJWT / Celery + Redis /
+    channels + daphne（WebSocket）/ SQLite(local) 或 PostgreSQL(shared) /
+    ffmpeg-python、Pillow、edge-tts（语音合成，可选化）、fpdf2、httpx、cryptography。
+
+  应用分层（apps/）：ai_gateway（协议优先的多供应商 AI 网关）、creation（核心：
+    会话/提案/审批/配方/派发/运行日志/harness）、billing（计费与额度闸）、
+    core、distribution、public_api。
+
+  部署方向：本地优先创作工作台 —— local 单 worker/SQLite，shared 企业能力可选。
+
+  工程规则：硬性规则 R1–R10、归档门禁、常用命令全部见仓库根目录 CLAUDE.md；
+    与其冲突时以 OpenSpec 主 spec 为准。
+
+# Per-artifact rules
+rules:
+  tasks:
+    # 改前影响面三问：任何修改动工前，先以"查询"而非"喂更多上下文"定位依赖，
+    # 防止修好一处、别处静默失效（多米诺）。三问均可用现有工具回答：
+    - "tasks.md 第 1 条固定为影响面分析：grep 谁消费被改的字段/函数/开关；读对应 specs/**/spec.md 的既有 Scenario 确认不违反；跑 python scripts/quality_gate.py 确认同 capability 无其它 active change 冲突（SPEC-004）"
+    # 共享逻辑必须收敛到单一 helper，禁止跨处复制同款逻辑（如 join_api_url
+    # 被适配器/发现/探测共用）；私有成员（_前缀）不得跨 app import。
+    - "涉及跨模块共享逻辑时，tasks 必须含一条'收敛到单一实现点'的核查项；发现复制粘贴的同款逻辑先收敛再改动"
+    # 全量测试是兜底不是第一道防线：不能只用"test apps 会绿"替代影响面分析。
+    - "完成标准不得只写'全量测试通过'；须写明本次改动的影响面结论（谁被波及、为何安全）"
 
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.
