@@ -7,6 +7,7 @@
 始终允许手动填 model_name 兜底 —— 本模块只是“可选下拉”，不强制。
 """
 import logging
+import math
 
 from .adapters import get_api_key
 from .http import safe_request
@@ -77,6 +78,76 @@ def _normalize_adapter_type(provider):
     return (getattr(provider, "adapter_type", "") or "").strip().lower()
 
 
+def _positive_int(value):
+    """只接受显式正整数；bool/字符串/0/负数一律忽略。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _finite_number(value):
+    """把上游显式数值（含数字字符串）归一为 float；非法/非有限值返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _extract_capabilities(item):
+    """把上游显式元数据映射为 capabilities；缺失/类型异常不推断、不写键。
+
+    约定键（metadata 变更）：context_window / supports_vision / is_free。
+    """
+    caps = {}
+    if not isinstance(item, dict):
+        return caps
+
+    context = _positive_int(item.get("context_length"))
+    if context is None:
+        context = _positive_int(item.get("context_window"))
+    if context is not None:
+        caps["context_window"] = context
+
+    architecture = item.get("architecture")
+    if isinstance(architecture, dict):
+        modalities = architecture.get("input_modalities")
+        if isinstance(modalities, list):
+            if any(
+                isinstance(m, str) and m.strip().lower() == "image"
+                for m in modalities
+            ):
+                caps["supports_vision"] = True
+        else:
+            # OpenRouter 旧形状："text+image->text"
+            modality = architecture.get("modality")
+            if isinstance(modality, str):
+                inputs = {part.strip().lower()
+                          for part in modality.split("->", 1)[0].split("+")}
+                if "image" in inputs:
+                    caps["supports_vision"] = True
+
+    pricing = item.get("pricing")
+    if isinstance(pricing, dict) and "prompt" in pricing and "completion" in pricing:
+        prompt = _finite_number(pricing.get("prompt"))
+        completion = _finite_number(pricing.get("completion"))
+        # 只有两项都显式为 0 才算供应商免费；部分为零不推断。
+        if prompt == 0 and completion == 0:
+            caps["is_free"] = True
+
+    if item.get("is_free") is True:
+        caps["is_free"] = True
+
+    return caps
+
+
 def _live_openai_models(provider):
     """OpenAI 兼容 GET {base_url}/models -> [{model_name, display_name, model_type}]。"""
     base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
@@ -89,7 +160,8 @@ def _live_openai_models(provider):
     for item in data:
         mid = item.get("id")
         if mid:
-            out.append({"model_name": mid, "display_name": mid, "model_type": "LLM"})
+            out.append({"model_name": mid, "display_name": mid, "model_type": "LLM",
+                        "capabilities": _extract_capabilities(item)})
     out.sort(key=lambda m: m["model_name"])
     return out[:_LIVE_MODELS_CAP]
 
@@ -108,7 +180,8 @@ def _live_claude_models(provider):
         if mid:
             out.append({"model_name": mid,
                         "display_name": item.get("display_name") or mid,
-                        "model_type": "LLM"})
+                        "model_type": "LLM",
+                        "capabilities": _extract_capabilities(item)})
     out.sort(key=lambda m: m["model_name"])
     return out[:_LIVE_MODELS_CAP]
 

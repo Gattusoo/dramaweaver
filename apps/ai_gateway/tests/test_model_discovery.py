@@ -92,6 +92,93 @@ class FetchProviderModelsTests(SimpleTestCase):
         self.assertEqual(result["source"], "static")
         self.assertEqual(result["models"], [])
 
+    def test_live_openai_maps_explicit_metadata(self):
+        provider = AIProvider(adapter_type="openrouter", provider_type="LLM",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+
+        def handler(request):
+            return _json_response({"data": [{
+                "id": "openrouter-model",
+                "context_length": 128000,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "pricing": {"prompt": "0", "completion": "0"},
+            }]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        caps = result["models"][0]["capabilities"]
+        self.assertEqual(caps["context_window"], 128000)
+        self.assertTrue(caps["supports_vision"])
+        self.assertTrue(caps["is_free"])
+
+    def test_live_openai_missing_metadata_not_inferred(self):
+        provider = AIProvider(adapter_type="openai", provider_type="LLM",
+                              base_url="https://api.openai.com/v1", api_key_encrypted="k")
+
+        def handler(request):
+            return _json_response({"data": [{"id": "gpt-4o"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["models"][0]["capabilities"], {})
+
+    def test_partial_zero_pricing_not_free(self):
+        provider = AIProvider(adapter_type="openrouter", provider_type="LLM",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+
+        def handler(request):
+            return _json_response({"data": [{
+                "id": "partial-price",
+                "pricing": {"prompt": "0", "completion": "0.000001"},
+            }]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertNotIn("is_free", result["models"][0]["capabilities"])
+
+    def test_invalid_metadata_types_ignored(self):
+        provider = AIProvider(adapter_type="openrouter", provider_type="LLM",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+
+        def handler(request):
+            return _json_response({"data": [{
+                "id": "bad-metadata",
+                "context_length": "128000",
+                "architecture": "text->text",
+                "pricing": [],
+                "is_free": "true",
+            }]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["models"][0]["capabilities"], {})
+
+    def test_explicit_is_free_true_mapped(self):
+        provider = AIProvider(adapter_type="openrouter", provider_type="LLM",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+
+        def handler(request):
+            return _json_response({"data": [{"id": "free-model", "is_free": True}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertTrue(result["models"][0]["capabilities"]["is_free"])
+
+    def test_live_claude_maps_explicit_metadata(self):
+        provider = AIProvider(adapter_type="claude", provider_type="LLM",
+                              base_url="https://api.anthropic.com", api_key_encrypted="k")
+
+        def handler(request):
+            return _json_response({"data": [{
+                "id": "claude-metadata",
+                "display_name": "Claude Metadata",
+                "context_window": 200000,
+            }]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["models"][0]["capabilities"]["context_window"], 200000)
+
     def test_non_llm_static(self):
         for adapter_type in ("flux", "kling", "minimax_tts"):
             provider = AIProvider(adapter_type=adapter_type,
@@ -158,6 +245,31 @@ class ProviderModelsAPITests(APITestCase):
         self.assertTrue(all(m.model_type == "VIDEO" for m in created))
         v1 = created.get(model_name="kling-v1")
         self.assertEqual(v1.display_name, "可灵 V1")
+
+    def test_import_preserves_metadata_capabilities(self):
+        provider = AIProvider.objects.create(
+            name="OpenRouter", provider_type="LLM", adapter_type="openrouter",
+            base_url="https://openrouter.ai/api/v1", api_key_encrypted="k", priority=1)
+        self.client.force_authenticate(self.admin)
+
+        def handler(request):
+            return _json_response({"data": [{
+                "id": "meta-model",
+                "display_name": "Meta Model",
+                "context_length": 64000,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "pricing": {"prompt": 0, "completion": 0},
+            }]})
+
+        with _CatalogClientPatcher(handler):
+            resp = self.client.post(
+                f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+                {"model_names": ["meta-model"]}, format="json")
+        self.assertEqual(resp.status_code, 200)
+        caps = AIModel.objects.get(provider=provider, model_name="meta-model").capabilities
+        self.assertEqual(caps["context_window"], 64000)
+        self.assertTrue(caps["supports_vision"])
+        self.assertTrue(caps["is_free"])
 
     def test_import_idempotent(self):
         provider = self._kling_provider()
