@@ -10,7 +10,12 @@
 - VIDEO：`openai_videos`（OpenAI Videos 兼容）、`kling_async`、`hailuo_async`。
 - 兜底：`custom_openai`（可配置路径的 OpenAI 兼容协议，按请求能力映射到 chat/images/audio/videos/models 路径）。
 
-`build_adapter(provider, model=None)` SHALL 按顺序解析协议：`model.api_protocol` → `provider.api_protocol` → 兼容 `provider.adapter_type` 别名 → 按请求能力默认。旧厂商别名（openai/deepseek/qwen/.../custom_openai、claude、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 只读归一为协议，SHALL NOT 再新增厂商别名。解析出的协议 SHALL 与请求能力族匹配；不匹配 SHALL 抛出 `protocol_capability_mismatch`，SHALL NOT 发起上游请求。
+`build_adapter(provider, model=None)` SHALL 按顺序解析协议：`model.api_protocol` → `provider.api_protocol` → 兼容 `provider.adapter_type` 别名 → 按请求能力默认。旧厂商别名（openai/deepseek/qwen/.../custom_openai、claude、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 只读归一为协议，SHALL NOT 再新增厂商别名。解析出的协议 SHALL 与请求能力族匹配；不匹配 SHALL 抛出 `protocol_capability_mismatch`，SHALL NOT 发起上游请求。协议路径 SHALL 通过共用的 `join_api_url(base, protocol, path)` 归一（Anthropic 去重末尾 `/v1`、Gemini 去重 `/v1beta`、OpenAI 系按既有约定不自动补）；适配器、发现与探测 SHALL NOT 各自拼接。任何将 `model_name` 拼入 URL path 的协议（至少 `gemini_generate`）SHALL 在请求前通过共用 `validate_model_name_for_path` 校验：匹配 `^[A-Za-z0-9._-]+$`、长度 ≤128、不等于 `.`/`..`；不合法 SHALL 抛 `invalid_model_name`，SHALL NOT 发起请求。实施时 SHALL 扫描 `kling_async`/`hailuo_async` 等既有路径插值协议并接入同一校验。
+
+#### Scenario: base_url 版本段去重
+
+- **WHEN** provider.api_protocol="anthropic_messages" 且 base_url="https://api.anthropic.com/v1"，或 gemini_generate 的 base_url 以 `/v1beta` 结尾
+- **THEN** 调用路径分别为 `/v1/messages` 与 `/v1beta/models`，不出现 `/v1/v1/` 或 `/v1beta/v1beta/`，与探测使用的归一一致
 
 #### Scenario: 同一协议服务多个厂商
 
@@ -35,16 +40,21 @@
 #### Scenario: 协议与请求能力不匹配
 
 - **WHEN** 以 `openai_audio_speech` 协议构造的适配器被用于 LLM 调用
-- **THEN** 抛出 `protocol_capability_mismatch`，不发起 HTTP 请求
+- **THEN** 抛出 `AIGatewayError`，消息以 `protocol_capability_mismatch:` 为前缀（走任务失败链），不发起 HTTP 请求、不产生 CostRecord
 
 #### Scenario: 未知协议
 
 - **WHEN** provider/model 配置了注册表外的协议标识
 - **THEN** 构造适配器失败并返回明确错误，列出支持的协议；不回退到任意协议
 
+#### Scenario: 路径模型名注入被拒
+
+- **WHEN** `gemini_generate` 模型的 `model_name` 为 `"../admin"`、含 `?`/`%`/`\`/空白，或为 `.`/`..`
+- **THEN** 适配器抛 `AIGatewayError`（消息以 `invalid_model_name:` 为前缀，走任务失败链），不发起 HTTP 请求；导入/保存该模型时返回 400（detail 前缀 `invalid_model_name:`），不落库
+
 ### Requirement: custom_openai 路径覆盖
 
-系统 SHALL 提供 `custom_openai` 协议作为 OpenAI 兼容兜底：当端点不匹配任一标准协议路径、但线格式仍为 OpenAI 兼容时，允许按能力覆盖路径。路径覆盖 SHALL 存于 `AIProvider.protocol_config`（JSON，可空），允许键 `models_path` / `chat_path` / `images_path` / `audio_path` / `videos_path`；值 SHALL 为 `/` 开头的相对路径，不得包含 `://`、`..` 或查询串。未配置的键 SHALL 使用协议默认路径；路径 SHALL 只拼接到已通过 SSRF 校验的 `base_url`，SHALL NOT 覆盖 host/scheme。系统 SHALL NOT 支持任意请求体映射、用户脚本或非 OpenAI 线格式；完全专有协议须新增协议实现。
+系统 SHALL 提供 `custom_openai` 协议作为 OpenAI 兼容兜底：当端点不匹配任一标准协议路径、但线格式仍为 OpenAI 兼容时，允许按能力覆盖路径。路径覆盖 SHALL 存于 `AIProvider.protocol_config`（JSON，可空），允许键 `models_path` / `chat_path` / `images_path` / `audio_path` / `videos_path`；值 SHALL 为 `/` 开头的相对路径，不得包含 `://`、字面或百分号编码的 `..`、`?`、`#`、`\`（校验前先 `unquote` 并归一化）；拼接后 path SHALL 仍以配置路径开头。未配置的键 SHALL 使用协议默认路径；路径 SHALL 只拼接到已通过 SSRF 校验的 `base_url`，SHALL NOT 覆盖 host/scheme。系统 SHALL NOT 支持任意请求体映射、用户脚本或非 OpenAI 线格式；完全专有协议须新增协议实现。
 
 #### Scenario: 自定义 chat 路径
 
@@ -97,7 +107,7 @@
 
 ### Requirement: Gemini generateContent 协议适配
 
-系统 SHALL 提供 `gemini_generate` 协议适配器，实现 `LLMAdapter` 的 `generate` 与 `chat`。请求 SHALL 映射为 Gemini API：`POST /v1beta/models/{model}:generateContent`（`base_url` 已含 `/v1beta` 时去重，不重复拼接）；内部消息转 `contents`（role `user`/`model` + `parts`），system 转 `systemInstruction`，`max_tokens`→`generationConfig.maxOutputTokens`、`top_p`→`generationConfig.topP`、`response_format={"type":"json_object"}`→`generationConfig.responseMimeType="application/json"`，工具转 `tools[].functionDeclarations`。API Key SHALL 通过 `x-goog-api-key` 头传递，SHALL NOT 放入 URL 查询串。响应 SHALL 拼接 `candidates[].content.parts[].text`；`functionCall` 转内部 `tool_use`；`finishReason=MAX_TOKENS` 映射 `stop_reason=max_tokens`；`usageMetadata.promptTokenCount/candidatesTokenCount` 映射统一 usage；HTTP 200 且 body 含 `error` 时 SHALL 抛业务错误。
+系统 SHALL 提供 `gemini_generate` 协议适配器，实现 `LLMAdapter` 的 `generate` 与 `chat`。请求 SHALL 映射为 Gemini API：`POST /v1beta/models/{model}:generateContent`（`base_url` 已含 `/v1beta` 时去重，不重复拼接；`{model}` 先经共用 `validate_model_name_for_path` 校验，不合法抛 `invalid_model_name` 且不发起请求）；内部消息转 `contents`（role `user`/`model` + `parts`），system 转 `systemInstruction`，`max_tokens`→`generationConfig.maxOutputTokens`、`top_p`→`generationConfig.topP`、`response_format={"type":"json_object"}`→`generationConfig.responseMimeType="application/json"`，工具转 `tools[].functionDeclarations`。`functionDeclarations[].parameters` SHALL 按 Gemini OpenAPI Schema 子集清洗：剥离 `$schema`、`$ref`、`additionalProperties`、`anyOf`、`oneOf` 等不支持关键字；无法表达时 SHALL 记录警告并降级，SHALL NOT 原样透传。API Key SHALL 通过 `x-goog-api-key` 头传递，SHALL NOT 放入 URL 查询串。响应 SHALL 拼接 `candidates[].content.parts[].text`；`functionCall` 转内部 `tool_use`；`finishReason=MAX_TOKENS` 映射 `stop_reason=max_tokens`；`usageMetadata.promptTokenCount/candidatesTokenCount` 映射统一 usage；HTTP 200 且 body 含 `error` 时 SHALL 抛业务错误。
 
 #### Scenario: 单轮生成
 
@@ -108,6 +118,11 @@
 
 - **WHEN** 创作助手以 `chat` 传入工具并收到 `functionCall` part
 - **THEN** 返回内部 `content_blocks` 含 `tool_use`，`stop_reason=tool_use`；工具结果以下一轮 `functionResponse` part 回传
+
+#### Scenario: 工具 schema 清洗
+
+- **WHEN** 工具 `input_schema` 含 `additionalProperties` / `$schema` / `$ref` 等 Gemini 不支持的关键字
+- **THEN** 发往 Gemini 的 `functionDeclarations[].parameters` 不含这些关键字，其余结构保留；无法表达时记录警告并降级，不原样透传
 
 #### Scenario: 规范名映射
 
@@ -121,12 +136,27 @@
 
 ### Requirement: OpenAI Videos 协议适配
 
-系统 SHALL 提供 `openai_videos` 协议适配器，实现 VIDEO 生成。创建 SHALL 使用 `POST /videos`，请求映射为 `model`、`prompt`、`seconds`（规范名 `duration`，取值 4/8/12）、`size`（规范名 `aspect_ratio` 按模型声明映射为 `WxH`）、`input_reference`（规范名 `last_frame_image` / 参考图）。适配器 SHALL 轮询 `GET /videos/{id}` 至 `completed` / `failed`，成功时 `GET /videos/{id}/content` 下载视频字节；SHALL 设置轮询间隔与总超时，超时/失败按异步任务失败处理，SHALL NOT 在创建请求中同步等待生成完成。上游不声明 `seconds`/`size` 约束时 SHALL NOT 猜测合法值。
+系统 SHALL 提供 `openai_videos` 协议适配器，实现 VIDEO 生成。创建 SHALL 使用 `POST /videos` 的 **multipart/form-data** 请求，字段映射为 `model`、`prompt`、`seconds`（规范名 `duration`，仅在契约声明且属上游合法集合 4/8/12 时发送）、`size`（规范名 `aspect_ratio`：契约直接声明 `fields.size` 时用其枚举值；否则仅按映射表 `9:16→720x1280`、`16:9→1280x720`、`4:7→1024x1792`、`7:4→1792x1024` 转为 `WxH`；无映射不下发并记 `param_unsupported`）、`input_reference`（规范名 `last_frame_image` / 参考图，SHALL 先经 SSRF 校验的安全下载/读取转为 multipart 文件，SHALL NOT 直接传 URL）。适配器 SHALL 轮询 `GET /videos/{id}` 至 `completed` / `failed`，成功时 `GET /videos/{id}/content` 下载视频字节（重定向逐跳校验）；SHALL 设置轮询间隔与总超时，超时/失败按异步任务失败处理，SHALL NOT 在创建请求中同步等待生成完成。上游不声明 `seconds`/`size` 约束时 SHALL NOT 猜测合法值；`seconds` 越界 SHALL 按协商记 `param_invalid`，未声明 SHALL 记 `param_unsupported` 且不下发。
 
 #### Scenario: 创建并轮询
 
 - **WHEN** VIDEO 模型 api_protocol="openai_videos"，调用参数 duration=8、aspect_ratio="9:16"
-- **THEN** 创建请求为 `POST /videos`，body 含 `seconds=8` 与契约映射的 `size`；随后轮询任务并在完成后下载内容
+- **THEN** 创建请求为 multipart/form-data 的 `POST /videos`，字段含 `seconds=8` 与 `size=720x1280`；随后轮询任务并在完成后下载内容
+
+#### Scenario: 参考图作为文件上传
+
+- **WHEN** 调用参数 last_frame_image 指向 http(s) 图片或本地素材
+- **THEN** 适配器经 SSRF 校验下载/读取后，以 multipart 文件字段 `input_reference` 上传；不把 URL 字符串直接放进该字段
+
+#### Scenario: duration 不在合法集合
+
+- **WHEN** 模型契约声明 `duration` 为 4/8/12，调用方传 duration=6
+- **THEN** 按协商记 `param_invalid` 并使用契约默认值；不向供应商发送 6
+
+#### Scenario: aspect_ratio 无映射
+
+- **WHEN** 契约声明 `aspect_ratio="1:1"`，且未直接声明 `fields.size`
+- **THEN** 创建请求不含 `size`，协商警告含 `param_unsupported`；不猜测尺寸
 
 #### Scenario: 失败任务
 
@@ -140,7 +170,7 @@
 
 ### Requirement: 运行时参数协商
 
-系统 SHALL 在 Gateway 调用协议适配器前，按所选模型的 `capabilities.parameters` 协商有效参数。`parameters` 缺席或 `strict=false` 时 SHALL 原样传递，调用行为与现状一致。`strict=true` 时：
+系统 SHALL 在 Gateway 调用协议适配器前，按所选模型的 `capabilities.parameters` 协商有效参数。`parameters` 缺席或 `strict=false` 时 SHALL 原样传递，调用行为与现状一致。`schema_version=1` 的契约中 `strict` SHALL 为必填布尔；缺失或非布尔时写入端点 SHALL 返回 400，不提供隐式默认。`strict=true` 时：
 
 - SHALL 只下发 `fields` 声明的可协商参数；未声明的可协商参数 SHALL 被丢弃并记录结构化警告 `param_unsupported`。
 - enum 值不匹配 SHALL 使用 `default`（无默认取首个值）并记录 `param_invalid`；数值越界同理；`required` 缺席 SHALL 使用默认值并记录 `param_defaulted`。
