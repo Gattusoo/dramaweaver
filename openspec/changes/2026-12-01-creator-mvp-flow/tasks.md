@@ -8,8 +8,9 @@
 > legacy 守卫回归覆盖 `test_generation_spec.py`、`test_asset_generation_optimization.py`、
 > `test_preview_redo.py`、`test_cost_estimator.py`、`test_preview.py`。
 > 静态门禁（quality_gate `--runtime` 0 error、Django check、makemigrations check、
-> openspec validate `--strict`）通过；全量 `manage.py test apps` **2083 用例 OK exit 0**
-> （2026-12-02 含 TTS 可选化最终代码，1561s，日志 `/tmp/shortplay-full-test-tts-optional-final.log`）。
+> openspec validate `--strict`）通过；全量 `manage.py test apps` **2107 用例 OK exit 0**
+> （2026-12-05 归档前，`DEPLOYMENT_MODE=shared CREATION_TASK_BACKEND=celery`，
+> 日志 `/tmp/shortplay-full-test-creator-archive-shared-2026-12-05.log`；2026-12-02 为 2083 用例）。
 > 真实环境项见 `docs/harness/verification-ledger.md`（均未验证/模拟验证）。
 
 ## 1. 契约与 API 骨架（P0）
@@ -90,7 +91,7 @@
 - [x] 7.2 纵向 smoke（导入）：粘贴已有剧本 → ScriptDraft → cast → storyboard → assets → compose；断言跳过 OUTLINE（`apps/creation/tests/test_creator_flow_smoke.py`）
 - [x] 7.3 权限矩阵：五步 run + import + draft PUT 的 owner/editor/viewer/removed/other/anonymous；冻结剧 403；权限先于 active_task；VoiceProfile 读 200/写 403
 - [x] 7.4 编辑/过期：剧本保存新版本 → 下游 stale；重跑分镜后旧图/配音/字幕按现有规则失效；不误删未变化素材；stale 依据依赖/指纹/source_script_version 而非时间戳；force 重跑过期步骤生成新版本
-- [x] 7.5 全量门禁：`python scripts/quality_gate.py --change 2026-12-01-creator-mvp-flow --runtime`、`python manage.py check`、`makemigrations --check --dry-run`、`openspec validate --all --strict`、`python manage.py test apps`（静态四项 0 error；2026-12-02 全量 apps 2070 用例 OK exit 0，日志 `%TEMP%/shortplay-full-test-creator-fix-final.log`；该轮后仅合入 cast 告警过滤与其定向回归，116 个 creator-flow 相关用例已复跑 OK）
+- [x] 7.5 全量门禁：`python scripts/quality_gate.py --change 2026-12-01-creator-mvp-flow --runtime`、`python manage.py check`、`makemigrations --check --dry-run`、`openspec validate --all --strict`、`python manage.py test apps`（静态四项 0 error；2026-12-05 归档前全量 apps 2107 用例 OK exit 0，`DEPLOYMENT_MODE=shared CREATION_TASK_BACKEND=celery`，日志 `/tmp/shortplay-full-test-creator-archive-shared-2026-12-05.log`；默认 local 配置下 billing hold 用例因设计短路不适用，非本变更回归）
 - [x] 7.6 真实环境验证台账：真实 LLM/图像/TTS、Windows `run_local_worker`、FFmpeg、真实凭证；记录 owner/环境/截止日期；未跑标记“未验证”（`docs/harness/verification-ledger.md`，本变更相关项均为“未验证/模拟验证”）
 
 > 原 7.7 前端契约已迁移至 `shortplayweb` 仓库 `frontend-creator-mvp-flow-consumption`（2026-12-02）；本仓不再保留前端任务。
@@ -99,14 +100,11 @@
 - [x] 7.9 失败/恢复验收：script/image/TTS/compose 各制造一次 FAILED，多个子任务失败时 `run` 一次重派全部缺失失败任务；重复 run 不重复；`force` 不重跑 done 步骤（`FlowRecoveryTests` + smoke 的 compose broker 失败重派）
 - [x] 7.10 审核/状态验收：`auto_advance=false` 全流程不产生 PAUSED_AT_*（含显式 audit_mode）；`auto_advance=true` 保留 audit_mode 暂停与 approve 恢复（`test_auto_advance_gate.py`；approve 恢复沿用既有 checkpoint 回归）
 
-## 8. P1（不阻塞 MVP）
+## 8. P1（已迁移）
 
-- [ ] 8.1 图像适配器参考图能力：SD/ComfyUI 或供应商原生参考图；`supports_reference` 与能力探测
-- [ ] 8.2 风格预设：一套 `animatic_v1` 风格（色调/字幕/转场/Ken Burns 变体）端到端接线
-- [ ] 8.3 BGM 授权元数据：license/source/attribution 字段与素材库校验；无授权不进入默认库
-- [ ] 8.4 多角色同镜参考图：同镜多个角色时的参考图选择与冲突提示
-- [ ] 8.5 分镜质量调优：按真实样本调整 15–25 镜/3–6 秒约束与提示词模板
-- [ ] 8.6 多集向导：跨集角色一致性、批量步骤状态与失败隔离（独立 change）
+> 原 P1 六项（参考图、风格预设、BGM 授权、多角色同镜、分镜调优、多集向导）已于 2026-12-05
+> 迁移至独立 change `2026-12-05-backend-creator-mvp-p1`。本 change 范围为 MVP P0，
+> 归档时 tasks 全部完成；后续能力在该 change 内按 R1 补 spec 后实施。
 
 ## 9. TTS 可选化（2026-12-02 追加，P0）
 

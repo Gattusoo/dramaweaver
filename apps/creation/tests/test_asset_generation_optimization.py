@@ -377,8 +377,13 @@ class BatchGenerateTests(OptimFixture, APITestCase):
         self.assertEqual(body.get("reason") or (body.get("data") or {}).get("reason"),
                          "play_frozen")
 
+    @override_settings(IS_LOCAL_MODE=False, ENABLE_BILLING_HOLD=True)
     def test_billing_gate_per_task(self):
-        """计费闸逐任务判定：占满槽位后批量 → FAILED 记录归 skipped(billing_gate)。"""
+        """计费闸逐任务判定：占满槽位后批量 → FAILED 记录归 skipped(billing_gate)。
+
+        仅在 shared 模式有意义：local 模式下 settings 强制 ENABLE_BILLING_HOLD=False，
+        派发闸按设计短路（见 test_billing_wiring 的 local 短路用例）。
+        """
         from apps.ai_gateway import redis_client
         from apps.billing.services.quotas import acquire_slot
         with patch.object(redis_client, "_store", redis_client.MemoryStore()):

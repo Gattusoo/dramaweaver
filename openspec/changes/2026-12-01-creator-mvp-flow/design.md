@@ -53,7 +53,7 @@ script → cast → storyboard → assets → compose
 - `status`：`locked | ready | running | done | failed`，由 `Asset` / `TaskRecord` / 模型投影计算，不落库。
 - `stale`：上游已变化（如剧本新版本、分镜重跑），当前步骤结果仍在但不代表最新输入。
 - `blockers`：`[{code, message, refs?}]`；`refs` 可带镜头/角色 ID 列表。
-- `next_action`：`generate_outline | generate_script | import | edit | run | retry_shot | compose | preview | none`。
+- `next_action` 封闭集合：`wait | retry | resolve_blockers | rerun | generate_outline | generate_script | cast_characters | generate_storyboard | generate_assets | compose | none`（与 `creator_flow._next_action` 及 spec 逐字一致）。
 - `estimate`：付费步骤尽量给区间；无定价/无模型时 `null`，不伪造 0。
 
 ### 2.2 运行步骤
@@ -305,6 +305,9 @@ def handle_asset_ready(asset):
 | 409 | 4090 | `active_task` | 当前步骤已有在跑任务 |
 | 409 | 4090 | `version_conflict` | `expected_version` 与当前 Asset 版本不一致 |
 | 409 | 4090 | `scene_removal_conflict` | 新 draft 删除已有下游的 Scene，未传 `confirm_remove=true` |
+| 402 | 4001 | `insufficient_points` | `run` 付费预检余额不足，不创建 TaskRecord |
+| 402 | 4029 | `daily_render_exhausted` | `run` 付费预检当日渲染时长超限，不创建 TaskRecord |
+| 409 | 4090 | `quota_exceeded` | `run` 付费预检并发槽位已满，不创建 TaskRecord |
 | 400 | 4000 | `compose_incomplete` | 合成前素材缺失（同时给 blockers） |
 | 403 | 4003 | `play_frozen` | 冻结剧 |
 | 404 | 4040 | `not_found` | 剧/分集不可见 |
@@ -370,3 +373,14 @@ def handle_asset_ready(asset):
 | D14 错误契约 | 沿用 `{code,msg,data}` 信封；`reason`/`blockers` 在顶层，`compose_incomplete` 用 400 | 与既有 `play_frozen`/API 约定一致，避免前端维护第二套错误解析 |
 | D15 失败重派粒度 | 按子任务（目标 + 任务类型）重派所有缺失失败任务，而非一条 | 多镜头失败时一次 run 可恢复，避免逐条点击和永久半失败 |
 | D16 TTS 可选 | `gen_params.tts_enabled` 缺省 true；关闭时不派 TTS、静音出片；开启时只为有有效声线的对白镜头派 TTS，缺声线/模型只告警 | 原生音频与静音+字幕都是合法成片形态；TTS 不应成为完成流程的前置，但已选择的配音失败仍需可重试 |
+
+## 11. 独立审查记录（fresh-eyes）
+
+- 日期：2026-12-05
+- 审查者：spec-reviewer（独立只读子代理，未参与本 change 编写）
+- 结论：PASS WITH FIXES → 修复后 PASS；覆盖矩阵覆盖 proposal/design/spec/tasks 四件套。
+- Blocking 及处置：
+  - B1 计费 preflight 的 `insufficient_points`/`daily_render_exhausted`/`quota_exceeded` 未入 spec/错误码表 → 已在 `specs/creation/creator-flow/spec.md` 步骤运行与幂等补契约与三条 Scenario，design §6.2 补三行。
+  - B2 `next_action` 封闭集合 design 与实现漂移 → 已在 spec 步骤就绪投影与 design §2.1 统一为实现集合，并补状态映射 Scenario。
+  - B3 tasks §8 P1 六项无对应 Requirement/Scenario → 已迁移至独立 change `2026-12-05-backend-creator-mvp-p1`，本 change 归档范围收敛为 P0。
+- Non-blocking：N2 `invalid_draft` 提示性 blocker、N3 `PUT draft` 的 `transaction.on_commit`、N4 VoiceProfile 匿名 401 Scenario 已补；N5 dispatcher 失效成片补派表述维持现状（现有 Scenario 已覆盖）。

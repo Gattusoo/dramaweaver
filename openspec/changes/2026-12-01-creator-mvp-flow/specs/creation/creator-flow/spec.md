@@ -31,7 +31,7 @@
 
 ### Requirement: 步骤就绪投影
 
-系统 SHALL 为每个步骤返回 `status ∈ locked / ready / running / done / failed`、`stale`、`ready`、`blockers[]`、`warnings[]`、`artifacts` 与 `estimate`。`status` SHALL 按以下优先级投影：有**必需任务** FAILED 且无在跑任务 → `failed`；有必需任务 PENDING/RUNNING/RETRYING → `running`；完成条件满足 → `done`；前置步骤未完成或缺少必需配置 → `locked`；否则 `ready`。可选任务（`CHARACTER_REF`、`BGM_SELECT`）失败或运行中 SHALL NOT 使步骤变为 `failed`/`running`，也 SHALL NOT 触发 `active_task`；其问题 SHALL 进入 `warnings[]`。`unassigned_dialogue` 在 `storyboard`/`assets` SHALL 作为 warning；无 `dialogue_character` 的镜头不派发 TTS，但不阻塞素材完成。`Play.gen_params["tts_enabled"]` SHALL 控制 TTS 是否启用（缺省 true）；关闭时不派发 TTS、字幕按估算时长生成、合成输出静音视频；开启时只为有可用 VoiceProfile 的对白镜头派发 TTS。上游剧本/分镜/素材产生新版本后，下游已完成步骤 SHALL 标记 `stale=true`，但 SHALL NOT 自动删除既有产物。`stale` SHALL 依据 `generation_spec.upstream` / `source_script_version` / `AssetDependency` 与当前最新 READY 上游的指纹/版本对比得出，不得仅靠时间戳推断；无依赖记录的历史资产保守视为 `stale=false`，直到重跑一次建立依赖。`blockers` SHALL 使用稳定 code 与可读 message，至少覆盖 `no_llm_model`、`no_image_model`、`no_credential`、`no_script`、`no_characters`、`invalid_draft`、`no_shots`、`missing_image`、`missing_subtitle`、`active_task`、`frozen`、`upstream_stale`。`warnings` SHALL 至少覆盖 `no_bgm`、`reference_not_supported`、`missing_dialogue_beats`、`shot_count_warning`、`duration_warning`、`no_voice`、`no_tts_model`、`unassigned_dialogue`、`missing_audio`、`tts_failed`。
+系统 SHALL 为每个步骤返回 `status ∈ locked / ready / running / done / failed`、`stale`、`ready`、`blockers[]`、`warnings[]`、`artifacts` 与 `estimate`。`status` SHALL 按以下优先级投影：有**必需任务** FAILED 且无在跑任务 → `failed`；有必需任务 PENDING/RUNNING/RETRYING → `running`；完成条件满足 → `done`；前置步骤未完成或缺少必需配置 → `locked`；否则 `ready`。可选任务（`CHARACTER_REF`、`BGM_SELECT`）失败或运行中 SHALL NOT 使步骤变为 `failed`/`running`，也 SHALL NOT 触发 `active_task`；其问题 SHALL 进入 `warnings[]`。`unassigned_dialogue` 在 `storyboard`/`assets` SHALL 作为 warning；无 `dialogue_character` 的镜头不派发 TTS，但不阻塞素材完成。`Play.gen_params["tts_enabled"]` SHALL 控制 TTS 是否启用（缺省 true）；关闭时不派发 TTS、字幕按估算时长生成、合成输出静音视频；开启时只为有可用 VoiceProfile 的对白镜头派发 TTS。上游剧本/分镜/素材产生新版本后，下游已完成步骤 SHALL 标记 `stale=true`，但 SHALL NOT 自动删除既有产物。`stale` SHALL 依据 `generation_spec.upstream` / `source_script_version` / `AssetDependency` 与当前最新 READY 上游的指纹/版本对比得出，不得仅靠时间戳推断；无依赖记录的历史资产保守视为 `stale=false`，直到重跑一次建立依赖。`next_action` SHALL 取以下封闭集合之一：`wait | retry | resolve_blockers | rerun | generate_outline | generate_script | cast_characters | generate_storyboard | generate_assets | compose | none`；`running→wait`、`failed→retry`、`locked→resolve_blockers`、`done` 且 `stale→rerun`、`done` 且不 stale→`none`，`ready` 时按当前步骤返回对应生成动作。`blockers` SHALL 使用稳定 code 与可读 message，至少覆盖 `no_llm_model`、`no_image_model`、`no_credential`、`no_script`、`no_characters`、`invalid_draft`、`no_shots`、`missing_image`、`missing_subtitle`、`active_task`、`frozen`、`upstream_stale`。`warnings` SHALL 至少覆盖 `no_bgm`、`reference_not_supported`、`missing_dialogue_beats`、`shot_count_warning`、`duration_warning`、`no_voice`、`no_tts_model`、`unassigned_dialogue`、`missing_audio`、`tts_failed`。`invalid_draft` 为提示性 blocker，不锁定步骤；用户可通过 `run` 触发重新生成。
 
 #### Scenario: 剧本完成解锁角色
 
@@ -68,9 +68,14 @@
 - **WHEN** 剧本保存新版本而既有分镜/素材未重跑
 - **THEN** `storyboard/assets/compose` 的 `stale=true`，已生成资产仍可查看，不自动删除
 
+#### Scenario: 下一步动作与步骤状态一致
+
+- **WHEN** 步骤分别为 `running` / `failed` / `locked` / `ready` / `done`（`stale=true`）/ `done`（`stale=false`）
+- **THEN** `next_action` 分别为 `wait` / `retry` / `resolve_blockers` / 对应生成动作 / `rerun` / `none`，且返回值始终落在封闭集合内
+
 ### Requirement: 步骤运行与幂等
 
-系统 SHALL 提供 `POST /api/plays/{id}/flow/{step}/run/`，只派发当前步骤缺失的子任务；已有 READY 产物或在跑任务的子任务 SHALL NOT 重复派发。成功派发 SHALL 返回 202 与 `dispatched[]`；无缺失任务 SHALL 返回 200 `noop=true`；当前步骤已有必需任务在跑 SHALL 返回 409 `active_task`；前置条件不满足 SHALL 返回 400 `flow_blocked` 并携带 blockers；冻结剧 SHALL 返回 403 `play_frozen`（信封业务码 4003）。未知 step SHALL 返回 400 `step_unknown`。步骤状态为 `failed` 且无在跑任务时，`run` SHALL 为每个仍缺失的子任务（按 play/episode/step/task_type/target 唯一）选择该子任务最新一条 FAILED TaskRecord 重派，SHALL NOT 只重派一条、SHALL NOT 永久 `noop`；已 READY 或已有在跑任务的子任务 SHALL 跳过；同一原任务已有在跑重试时 SHALL NOT 再次创建。重派 SHALL 经 dispatcher 创建 TaskRecord（保留 `retry_of` 审计链），冻结与逐任务计费闸照常生效。`force=true` SHALL 仅对 `failed`/`stale` 步骤生效：`failed` 按上述规则重派缺失失败子任务；`stale` 为受影响子任务创建带 `input_summary.force=true` 的新任务以绕过指纹复用；对 `done`/`ready` 步骤 SHALL 返回 200 `noop=true`，不得重跑。`confirm_remove=true` SHALL 仅对 `script` 步骤生效并传递给剧本生成任务。并发重复请求 SHALL NOT 产生重复付费任务。
+系统 SHALL 提供 `POST /api/plays/{id}/flow/{step}/run/`，只派发当前步骤缺失的子任务；已有 READY 产物或在跑任务的子任务 SHALL NOT 重复派发。成功派发 SHALL 返回 202 与 `dispatched[]`；无缺失任务 SHALL 返回 200 `noop=true`；当前步骤已有必需任务在跑 SHALL 返回 409 `active_task`；前置条件不满足 SHALL 返回 400 `flow_blocked` 并携带 blockers；冻结剧 SHALL 返回 403 `play_frozen`（信封业务码 4003）。未知 step SHALL 返回 400 `step_unknown`。步骤状态为 `failed` 且无在跑任务时，`run` SHALL 为每个仍缺失的子任务（按 play/episode/step/task_type/target 唯一）选择该子任务最新一条 FAILED TaskRecord 重派，SHALL NOT 只重派一条、SHALL NOT 永久 `noop`；已 READY 或已有在跑任务的子任务 SHALL 跳过；同一原任务已有在跑重试时 SHALL NOT 再次创建。重派 SHALL 经 dispatcher 创建 TaskRecord（保留 `retry_of` 审计链），冻结与逐任务计费闸照常生效。`force=true` SHALL 仅对 `failed`/`stale` 步骤生效：`failed` 按上述规则重派缺失失败子任务；`stale` 为受影响子任务创建带 `input_summary.force=true` 的新任务以绕过指纹复用；对 `done`/`ready` 步骤 SHALL 返回 200 `noop=true`，不得重跑。`confirm_remove=true` SHALL 仅对 `script` 步骤生效并传递给剧本生成任务。并发重复请求 SHALL NOT 产生重复付费任务。`run` 在派发付费任务前 SHALL 调用 `billing.services.gate.preflight`；预检拒绝 SHALL 返回 `402 insufficient_points`（信封 4001）、`402 daily_render_exhausted`（信封 4029）或 `409 quota_exceeded`（信封 4090），SHALL NOT 创建任何 TaskRecord；逐任务计费闸仍为最终权威。
 
 #### Scenario: 重复点击不重复派发
 
@@ -112,9 +117,24 @@
 - **WHEN** 请求 `POST /api/plays/{id}/flow/audio/run/`
 - **THEN** 返回 400 `step_unknown`，不派发任务
 
+#### Scenario: 预检余额不足
+
+- **WHEN** 用户运行付费步骤，且计费预检因钱包余额不足抛出 `InsufficientPoints`
+- **THEN** 返回 402，信封 code 4001，`reason=insufficient_points`，不创建任何 TaskRecord
+
+#### Scenario: 预检每日渲染超限
+
+- **WHEN** 用户运行 `compose`，且当日渲染时长已耗尽
+- **THEN** 返回 402，信封 code 4029，`reason=daily_render_exhausted`，不创建任何 TaskRecord
+
+#### Scenario: 预检并发配额满
+
+- **WHEN** 用户运行付费步骤，且并发槽位已满
+- **THEN** 返回 409，信封 code 4090，`reason=quota_exceeded`，不创建任何 TaskRecord
+
 ### Requirement: 剧本导入与版本化
 
-系统 SHALL 提供 `POST /api/plays/{id}/flow/script/import/` 与 `GET/PUT /api/plays/{id}/flow/script/draft/`。导入 SHALL 同步解析文本并创建 `EPISODE_SCRIPT` Asset 与 `ScriptDraft`，保留原始文本；解析无法切分场景时 SHALL 退化为单场景 + 全文，SHALL NOT 丢弃或重写对白。空文本或超过配置上限 SHALL 返回 400 `invalid_script`。导入/编辑 SHALL 在单一事务内同步 Asset、ScriptDraft 与 `Scene`；任一写入失败 SHALL NOT 留下半份剧本或半套场景。`PUT` 保存 SHALL 要求 `expected_version` 等于当前 Asset.version，成功创建新版本并将旧版本标记 SUPERSEDED；版本不一致 SHALL 返回 409 `version_conflict`；当前剧本任务在跑 SHALL 返回 409 `active_task`。新 draft 中不存在的 Scene 若已有 Shot/Asset，默认 SHALL 返回 409 `scene_removal_conflict`；只有显式 `confirm_remove=true` 才级联删除并返回 `removed_scene_numbers`。保存后下游步骤 SHALL 标记 stale，SHALL NOT 自动删除镜头或素材（`confirm_remove=true` 的显式删除除外）。
+系统 SHALL 提供 `POST /api/plays/{id}/flow/script/import/` 与 `GET/PUT /api/plays/{id}/flow/script/draft/`。导入 SHALL 同步解析文本并创建 `EPISODE_SCRIPT` Asset 与 `ScriptDraft`，保留原始文本；解析无法切分场景时 SHALL 退化为单场景 + 全文，SHALL NOT 丢弃或重写对白。空文本或超过配置上限 SHALL 返回 400 `invalid_script`。导入/编辑 SHALL 在单一事务内同步 Asset、ScriptDraft 与 `Scene`；任一写入失败 SHALL NOT 留下半份剧本或半套场景；事务提交后 SHALL 再触发下游事件（`transaction.on_commit`）。`PUT` 保存 SHALL 要求 `expected_version` 等于当前 Asset.version，成功创建新版本并将旧版本标记 SUPERSEDED；版本不一致 SHALL 返回 409 `version_conflict`；当前剧本任务在跑 SHALL 返回 409 `active_task`。新 draft 中不存在的 Scene 若已有 Shot/Asset，默认 SHALL 返回 409 `scene_removal_conflict`；只有显式 `confirm_remove=true` 才级联删除并返回 `removed_scene_numbers`。保存后下游步骤 SHALL 标记 stale，SHALL NOT 自动删除镜头或素材（`confirm_remove=true` 的显式删除除外）。
 
 #### Scenario: 导入保留原文
 
@@ -217,6 +237,11 @@
 
 - **WHEN** 非平台管理员创建/修改/删除 VoiceProfile
 - **THEN** 返回 403，不修改声线目录
+
+#### Scenario: 匿名读取声线目录被拒
+
+- **WHEN** 未认证用户请求 `GET /api/voice-profiles/` 或详情
+- **THEN** 返回 401，不返回声线数据
 
 #### Scenario: 手动补角色后继续
 

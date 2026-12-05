@@ -184,6 +184,7 @@ class FlowProjectionTests(FlowApiBase):
         self.assertEqual(script["next_action"], "generate_outline")
         cast = self.step(response, "cast")
         self.assertEqual(cast["status"], "locked")
+        self.assertEqual(cast["next_action"], "resolve_blockers")
         self.assertIn("no_script", [b["code"] for b in cast["blockers"]])
 
         draft = self.client.get(f"/api/plays/{play.pk}/flow/script/draft/")
@@ -233,6 +234,10 @@ class FlowProjectionTests(FlowApiBase):
         self.assertEqual(response.status_code, 202)
         data = response.json()["data"]
         self.assertEqual(data["dispatched"][0]["task_type"], TaskType.OUTLINE)
+        # 在跑（PENDING 亦属 running 投影）→ next_action=wait
+        script = self.step(self.flow(play), "script")
+        self.assertEqual(script["status"], "running")
+        self.assertEqual(script["next_action"], "wait")
         self.assertEqual(TaskRecord.objects.filter(
             play=play, task_type=TaskType.OUTLINE).count(), 1)
         # 运行中再次触发 → 409，不重复派发
@@ -898,6 +903,10 @@ class FlowRecoveryTests(FlowApiBase):
                 TaskType.OUTLINE, play=play, episode=episode)
         failed.refresh_from_db()
         self.assertEqual(failed.status, TaskStatus.FAILED)
+        # 失败且无在跑任务 → failed/retry
+        script = self.step(self.flow(play), "script")
+        self.assertEqual(script["status"], "failed")
+        self.assertEqual(script["next_action"], "retry")
 
         response = self.run_step(play, "script")
         self.assertEqual(response.status_code, 202, response.content)
@@ -1189,6 +1198,12 @@ class FlowPermissionTests(FlowApiBase):
             {"name": "x", "gender": "FEMALE", "provider": self.provider.pk,
              "voice_id": "v"}, format="json")
         self.assertEqual(response.status_code, 403)
+
+    def test_voice_catalog_rejects_anonymous(self):
+        from rest_framework.test import APIClient
+        anonymous = APIClient()
+        self.assertEqual(
+            anonymous.get("/api/voice-profiles/").status_code, 401)
 
 
 class FlowBillingGateTests(FlowApiBase):
