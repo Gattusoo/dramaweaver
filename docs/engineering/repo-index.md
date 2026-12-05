@@ -53,7 +53,7 @@
 | 任务派发 | `apps/creation/pipeline/dispatcher.py`、`state_machine.py`、`checkpoints.py` | 任务状态机、检查点、重派 |
 | 本地 worker | `apps/creation/pipeline/local_backend.py`、`management/commands/run_local_worker.py` | local 模式单 worker / SQLite 队列 |
 | 计费闸 | `apps/billing/services/gate.py`、`wallet.py`、`quotas.py`、`alarms.py` | 派发前额度检查、hold/扣费、告警 |
-| AI 网关 | `apps/ai_gateway/adapters.py`、`gateway.py`、`router.py`、`security.py`、`http.py`、`model_catalog.py`、`credentials.py` | 协议适配、调用编排、路由/故障转移、SSRF/密钥、共享 HTTP、静态目录、凭证 |
+| AI 网关 | `apps/ai_gateway/adapters.py`、`gateway.py`、`router.py`、`security.py`、`http.py`、`protocols.py`、`model_catalog.py`、`credentials.py` | 协议适配、调用编排、路由/故障转移、SSRF/密钥、共享 HTTP、协议注册表/URL 归一、静态目录、凭证 |
 | 助手循环 | `apps/creation/assistant/runner.py`、`tools.py`、`registry.py`、`policy.py`、`approvals.py` | 轮次执行、工具、工具注册、策略审批、审批流 |
 | 运行日志/回放 | `apps/creation/assistant/run_journal.py`、`events.py`、`trace.py`；模型 `AssistantRunEvent` | 事件事实源、回放、追踪 |
 | 会话树/压缩 | `apps/creation/assistant/session_tree.py`、`compaction.py`、`memory_layers.py`、`project_memory.py` | 分支会话、上下文压缩、分层记忆 |
@@ -79,7 +79,7 @@
 `application/settings.py` 定义 → 消费方读取 → API 读写 → `conf/env.example.py` → 文档 → 开/关两条激活测试 + 端到端契约测试 → `quality_gate.py` FLAG-*。
 
 **4) 改 AI 协议 / 供应商**
-`ai_gateway/adapters.py`（协议）→ `router.py`（路由/故障转移）→ `model_catalog.py`（目录）→ `serializers.py` → `views.py`（探测/发现/导入）→ 契约 `openspec/specs/ai-gateway/{adapters,provider-management,...}`。
+`ai_gateway/adapters.py`（协议）→ `router.py`（路由/故障转移）→ `protocols.py`（协议注册表/URL 归一）→ `model_catalog.py`（目录）→ `serializers.py` → `views.py`（探测/发现/导入）→ 契约 `openspec/specs/ai-gateway/{adapters,provider-management,...}`。
 
 **5) 改派发 / 计费**
 `pipeline/dispatcher.py` → `billing/services/gate.py` → `apps/creation/tests/test_billing_wiring.py` 类回归 → `openspec/specs/pipeline/task-dispatcher`、`billing/*`。

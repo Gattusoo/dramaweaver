@@ -1,9 +1,18 @@
 """ai_gateway serializers。"""
 from django.db import IntegrityError, transaction
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 
 from .models import AIModel, AIProvider, CostRecord, ProviderVisibility, UserProviderCredential
 from .security import validate_base_url
+
+
+class ProtocolContractError(APIException):
+    """协议写入错误：走 400 {"detail": "<标识>: ..."} 统一通道。"""
+
+    status_code = 400
+    default_detail = "protocol_capability_mismatch"
+    default_code = "protocol_capability_mismatch"
 
 
 class AIModelSerializer(serializers.ModelSerializer):
@@ -11,9 +20,26 @@ class AIModelSerializer(serializers.ModelSerializer):
         model = AIModel
         fields = [
             "id", "provider", "model_name", "display_name", "model_type",
-            "capabilities", "cost_config", "is_active", "created_at",
+            "api_protocol", "capabilities", "cost_config", "is_active", "created_at",
         ]
         read_only_fields = ["created_at"]
+
+    def validate(self, attrs):
+        model_type = attrs.get("model_type") or getattr(self.instance, "model_type", None)
+        if "api_protocol" in attrs:
+            api_protocol = attrs.get("api_protocol") or None
+            attrs["api_protocol"] = api_protocol
+        else:
+            api_protocol = getattr(self.instance, "api_protocol", None)
+        if api_protocol:
+            from .protocols import PROTOCOLS, protocol_matches_type
+            if api_protocol not in PROTOCOLS:
+                raise ProtocolContractError(
+                    f"未知的 api_protocol: {api_protocol}")
+            if model_type and not protocol_matches_type(api_protocol, model_type):
+                raise ProtocolContractError(
+                    f"protocol_capability_mismatch: {api_protocol} 不属于 {model_type} 能力族")
+        return attrs
 
 
 class AIModelCreationSerializer(serializers.ModelSerializer):
@@ -37,7 +63,8 @@ class AIProviderSerializer(serializers.ModelSerializer):
     class Meta:
         model = AIProvider
         fields = [
-            "id", "name", "provider_type", "adapter_type", "base_url", "api_key_encrypted",
+            "id", "name", "provider_type", "adapter_type", "api_protocol",
+            "base_url", "api_key_encrypted",
             "has_key", "visibility", "created_by", "is_active", "priority",
             "rate_limit", "timeout_seconds", "retry_count", "models", "created_at",
             "service_fee_per_call",
@@ -112,6 +139,24 @@ class AIProviderSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     "base_url": "custom 行仅允许 https 公网地址（http 与内网均不允许）。"
                 })
+
+        if "api_protocol" in attrs:
+            api_protocol = attrs.get("api_protocol") or None
+            attrs["api_protocol"] = api_protocol
+        else:
+            api_protocol = (getattr(self.instance, "api_protocol", None)
+                            if self.instance is not None else None)
+        if api_protocol and ("api_protocol" in attrs or "provider_type" in attrs):
+            from .protocols import PROTOCOLS, protocol_matches_type
+            if api_protocol not in PROTOCOLS:
+                raise ProtocolContractError(
+                    f"未知的 api_protocol: {api_protocol}")
+            provider_type = (attrs.get("provider_type")
+                             or getattr(self.instance, "provider_type", None))
+            if provider_type and not protocol_matches_type(api_protocol, provider_type):
+                raise ProtocolContractError(
+                    f"protocol_capability_mismatch: {api_protocol} "
+                    f"不属于 {provider_type} 能力族")
 
         return attrs
 

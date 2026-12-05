@@ -22,18 +22,20 @@
 
 ## 2. 模型发现与导入契约（P1）
 
-- [ ] 2.1 `model_catalog.py::_live_openai_models/_live_claude_models`：返回 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`；未知保持 null，不静默填 LLM
-- [ ] 2.2 上游显式模态元数据（如 OpenRouter `architecture.modality`）→ `upstream_metadata/high`；保守名称启发式 → `name_heuristic/low`；其余 `unknown/none`
-- [ ] 2.3 `fetch_provider_models`：`existing` 保持 `[str]` 向后兼容；新增 `existing_models: [{model_name, model_type, api_protocol, is_active}]` 供前端按模态/协议分组；测试同时断言两者
-- [ ] 2.4 `views.import_provider_models`：接受 `models: [{model_name, model_type, api_protocol?}]`；每项类型/协议族校验；缺选择返回 400 `selection_required`
-- [ ] 2.5 兼容 `model_names`：按 provider 默认类型导入，响应 `warnings: ["legacy_default_type"]`
-- [ ] 2.6 已存在 `(provider, model_name)` 跳过；类型或协议不同返回 `conflicts`，不静默改；`imported/skipped/failed/conflicts` 与实际一致
-- [ ] 2.7 测试：混合模态/混合协议 catalog、显式导入、缺选择 400、legacy 警告、类型/协议冲突、幂等、计数
-- [ ] 2.8 `docs/API.md` 更新发现/导入响应与错误码（统一通道约定：HTTP 400/409 为 `{"detail": "<标识>: ..."}` 前缀形状，运行时 `protocol_capability_mismatch`/`no_model_for_capability` 经 `AIGatewayError` 消息前缀抛出走任务失败链，不新增 code 字段）
-- [ ] 2.9 `model_catalog.py` 新增 Gemini 目录：`GET /v1beta/models`，`models[].name` 去 `models/` 前缀，`inputTokenLimit/outputTokenLimit` → `limits`；`suggested_model_type=LLM`、`suggested_protocol=gemini_generate`；`supportedGenerationMethods` 缺 `generateContent` 时跳过
-- [ ] 2.10 发现目录分页与截断：Anthropic `/v1/models`（`has_more`/`last_id`）与 Gemini `/v1beta/models`（`pageToken`/`nextPageToken`）按上游游标翻页，每目录最多 4 页且总量 ≤`_LIVE_MODELS_CAP`（200）；截断时响应标 `models_truncated=true`（任一目录有未读下一页或达 200 上限；恰 200 且无下一页为 false）；Anthropic 目录带 `x-api-key` + `anthropic-version`；测试 fake 分页端点
+- [x] 2.1 `model_catalog.py::_live_openai_models/_live_claude_models`：返回 `suggested_model_type` / `suggested_protocol` / `model_type_source` / `confidence`；未知保持 null，不静默填 LLM
+- [x] 2.2 上游显式模态元数据（如 OpenRouter `architecture.modality`）→ `upstream_metadata/high`；保守名称启发式 → `name_heuristic/low`；其余 `unknown/none`
+- [x] 2.3 `fetch_provider_models`：`existing` 保持 `[str]` 向后兼容；新增 `existing_models: [{model_name, model_type, api_protocol, is_active}]` 供前端按模态/协议分组；测试同时断言两者
+- [x] 2.4 `views.import_provider_models`：接受 `models: [{model_name, model_type, api_protocol?}]`；每项类型/协议族校验；缺选择返回 400 `selection_required`
+- [x] 2.5 兼容 `model_names`：按 provider 默认类型导入，响应 `warnings: ["legacy_default_type"]`
+- [x] 2.6 已存在 `(provider, model_name)` 跳过；类型或协议不同返回 `conflicts`，不静默改；`imported/skipped/failed/conflicts` 与实际一致
+- [x] 2.7 测试：混合模态/混合协议 catalog、显式导入、缺选择 400、legacy 警告、类型/协议冲突、幂等、计数
+- [x] 2.8 `docs/API.md` 更新发现/导入响应与错误码（统一通道约定：HTTP 400/409 为 `{"detail": "<标识>: ..."}` 前缀形状，运行时 `protocol_capability_mismatch`/`no_model_for_capability` 经 `AIGatewayError` 消息前缀抛出走任务失败链，不新增 code 字段）
+- [x] 2.9 `model_catalog.py` 新增 Gemini 目录：`GET /v1beta/models`，`models[].name` 去 `models/` 前缀，`inputTokenLimit/outputTokenLimit` → `limits`；`suggested_model_type=LLM`、`suggested_protocol=gemini_generate`；`supportedGenerationMethods` 缺 `generateContent` 时跳过
+- [x] 2.10 发现目录分页与截断：Anthropic `/v1/models`（`has_more`/`last_id`）与 Gemini `/v1beta/models`（`pageToken`/`nextPageToken`）按上游游标翻页，每目录最多 4 页且总量 ≤`_LIVE_MODELS_CAP`（200）；截断时响应标 `models_truncated=true`（任一目录有未读下一页或达 200 上限；恰 200 且无下一页为 false）；Anthropic 目录带 `x-api-key` + `anthropic-version`；测试 fake 分页端点
+- [x] 2.11 行为收紧回归（R9）：既有 import 端点用例中「空 body/仅空 models 默认导入全部」改为断言 400 `selection_required`；扫描 ai_gateway 既有 import/发现相关测试并同步，不静默打红
 
-- [ ] 2.11 行为收紧回归（R9）：既有 import 端点用例中「空 body/仅空 models 默认导入全部」改为断言 400 `selection_required`；扫描 ai_gateway 既有 import/发现相关测试并同步，不静默打红
+> P1 实施注记（2026-12-05）：新增 `apps/ai_gateway/protocols.py`（协议族/旧别名/`join_api_url`/`validate_model_name_for_path`）供发现与导入共用；为让 `AIModel.api_protocol` 可落库，提前加入 §3.1 的两个可空字段与迁移（`protocol_config` 仍留 §3.1）。`KNOWN_MODELS` 静态目录无官方可核实的 context/free/vision 条目，按 metadata 2.2 保持为空。导入按「生效协议」（显式值或 provider 默认值）校验与 `model_type` 同族，provider 默认协议不匹配时返回 400 `protocol_capability_mismatch`。测试：`apps.ai_gateway` 226 OK。
+> 阶段边界：P1 只完成 `api_protocol` 的存储/读取/发现使用；运行时 `build_adapter` 仍按旧 `adapter_type`，协议优先解析在 P3（4.1–4.3）接线。本 change 不单独归档，P1 完成不改变现有调用路径。
 
 ## 3. 生命周期（P2）
 

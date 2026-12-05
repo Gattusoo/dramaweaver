@@ -437,7 +437,8 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 ## 5. AI 配置 `/api/`
 
 ### 供应商 `/api/ai-providers/`（按 `visibility` 分流）
-字段：`id, name, provider_type, adapter_type, base_url, api_key_encrypted, visibility, created_by, is_active, priority, rate_limit, timeout_seconds, retry_count, models[], created_at`
+字段：`id, name, provider_type, adapter_type, api_protocol, base_url, api_key_encrypted, visibility, created_by, is_active, priority, rate_limit, timeout_seconds, retry_count, models[], created_at`
+- `api_protocol`（可空）：默认线协议，如 `openai_chat` / `anthropic_messages` / `gemini_generate`；空表示按旧 `adapter_type` 别名解析。写入时须属于支持协议且与 `provider_type` 同能力族，否则 `400`（`detail` 前缀 `protocol_capability_mismatch:`）。
 
 - **platform 行**：仅平台管理员可创建/修改/删除；普通用户可读取目录。普通用户 POST platform → `400`，`data.errors.visibility`；普通用户 PATCH/DELETE platform → `403`（对象级权限先于请求体校验，不包装成 400）。
 - **custom 行**：已认证用户可创建（`created_by` 自动为请求者），强制公网 HTTPS，不得携带 `api_key_encrypted`（Key 走用户凭证）；属主本人可读写，其他普通用户不可见，PATCH/DELETE 他人 custom → `404`。
@@ -461,7 +462,9 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 ```
 
 ### 模型 `/api/ai-models/`（仅 admin）
-字段：`id, provider, model_name, display_name, model_type, capabilities, cost_config, is_active, created_at`
+字段：`id, provider, model_name, display_name, model_type, api_protocol, capabilities, cost_config, is_active, created_at`
+- `api_protocol`（可空）：模型级协议覆盖，优先于 `provider.api_protocol`；须与 `model_type` 同能力族，否则 `400`（`detail` 前缀 `protocol_capability_mismatch:`）。聚合供应商可按模型指定 `openai_chat` / `openai_images` / `openai_audio_speech` / `openai_videos`。
+  - 阶段边界：P1 已完成字段读写、发现与导入落库；运行时适配器选择仍按 provider `adapter_type`，协议优先解析在 P3 接线（本变更不单独归档）。
 
 ### 配方 `/api/agent-configs/`（认证用户；平台管理员可见全量，普通用户仅自己 + 模板）
 字段：`id, name, description, llm_model, tts_model, image_model, video_model, llm_model_id, tts_model_id, image_model_id, video_model_id, llm_failover, tts_failover, image_failover, video_failover, retry_count, retry_backoff, fallback_on_limit, default_audit_mode, default_redo_granularity, consistency_mode, prompt_templates, style_params, is_template, created_by, created_at`
@@ -583,17 +586,29 @@ Provider 健康看板：
 - **视频**：可灵 Kling（JWT 鉴权，api_key 存 `access_key:secret_key`）、海螺 MiniMax（base_url 需带 `?GroupId=xxx`）。两者均为异步提交 + 内部轮询，同步返回结果。
 
 ### GET /api/ai-gateway/providers/{id}/models/
-拉取该供应商可用模型 → `200` `{ source, models, existing }`
-- `source`：`live`（LLM 通过 `GET {base_url}/models` 实时拉取）| `static`（图像/语音/视频用内置已知清单；LLM 拉取失败也回退此项）。
-- `models`：`[ { model_name, display_name, model_type, capabilities?, cost_config? } ]`。
-- `existing`：该供应商下已导入的 model_name 列表，供前端标记。
+拉取该供应商可用模型 → `200` `{ source, models, existing, existing_models, models_truncated }`
+- `source`：`live`（按 `api_protocol`/旧 `adapter_type` 选目录实时拉取）| `static`（图像/语音/视频用内置已知清单；LLM 拉取失败也回退此项）。
+  - LLM 目录：OpenAI 兼容 `GET {base_url}/models`、Anthropic `GET {base_url}/v1/models`、原生 Gemini `GET {base_url}/v1beta/models`。
+- `models`：`[ { model_name, display_name, model_type（可空）, suggested_model_type, suggested_protocol, model_type_source, confidence, capabilities?, cost_config? } ]`。
+  - `suggested_model_type`：可空；`model_type_source` ∈ `upstream_metadata` / `name_heuristic` / `unknown`；`confidence` ∈ `high` / `low` / `none`。无法判断时保持 `null`/`unknown`/`none`，不静默填 LLM。
+  - `suggested_protocol`：与建议类型同能力族；无法判断时为 `null`。
+  - `capabilities` 可含 `context_window` / `supports_vision` / `is_free`（仅上游显式字段；缺失不推断）。
+- `existing`：该供应商下已导入的 model_name 字符串数组（向后兼容）。
+- `existing_models`：`[ { model_name, model_type, api_protocol, is_active } ]`，供前端按模态/协议分组；`api_protocol=null` 表示继承 provider 默认协议。
+- `models_truncated`：目录分页/截断标记。Anthropic/Gemini 每目录最多 4 页且总量 ≤200；任一目录有未读下一页或超过 200 上限为 `true`，恰好 200 且无下一页为 `false`。
 - 始终可手动填 `model_name` 兜底，本端点只是可选下拉。
 
 ### POST /api/ai-gateway/providers/{id}/models/import/
-批量导入模型为 `AIModel` → `200` `{ imported, skipped }`
-- body `{ "model_names": ["kling-v1", ...] }`；缺省 `model_names` 时导入全部「尚未导入」的已知/实时模型。
-- 幂等：已存在的 model_name 跳过（进入 `skipped`），不会重复创建。
-- 元数据（display_name / model_type / cost_config）优先取内置清单，缺失时用 provider 的 `provider_type` 兜底。
+按显式选择导入模型 → `200` `{ imported, skipped, failed, conflicts, warnings }`
+- body 二选一：
+  - `{ "models": [ { "model_name": "...", "model_type": "LLM|IMAGE|TTS|VIDEO", "api_protocol": "openai_chat" } ] }`（推荐；`api_protocol` 可省略，省略时继承 `provider.api_protocol`，继承值须与 `model_type` 同族，否则 `400`）
+  - `{ "model_names": ["..."] }`（兼容旧客户端；按 provider 默认类型导入，`warnings` 含 `legacy_default_type`）
+- 两者都缺失或为空 → `400` `{"detail": "selection_required: ..."}`；不再默认导入全部。
+- `api_protocol`（显式或继承后的生效协议）必须属于支持协议且与 `model_type` 同能力族；不匹配 → `400` `{"detail": "protocol_capability_mismatch: ..."}`（含 provider 默认协议与所选类型不兼容的情况）。
+- 若解析后的协议会把 `model_name` 拼入 URL path（如 `gemini_generate`），模型名必须匹配 `^[A-Za-z0-9._-]+$`、长度 ≤128、非 `.`/`..`；否则 `400` `{"detail": "invalid_model_name: ..."}`，不落库、不发上游请求。
+- 幂等：已存在的 `(provider, model_name)` 类型/协议一致时进入 `skipped`；类型或协议不同进入 `conflicts`（含 `existing` / `requested`），不静默覆盖。
+- `imported` / `skipped` / `failed` / `conflicts` 与数据库实际变化一致。
+- 元数据（display_name / capabilities / cost_config）优先取发现结果，缺失时用 `model_name` 与空对象兜底。
 
 ### POST /api/ai-gateway/providers/{id}/test/
 连通性测试 → `200` `{ success, latency_ms, error }`

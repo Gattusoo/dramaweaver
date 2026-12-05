@@ -1,7 +1,7 @@
 # Proposal: 供应商模型能力分型、协议适配与生命周期（protocol-first routing, parameter contracts）
 
-> 状态：P0 已实施（12/75 任务）；P1–P5 规划中。2026-12-03 立项。
-> 本变更只定义后端契约与实施任务，不改业务代码；前端模型选择/批量管理界面由 `shortplayweb` 仓库按此契约另立 change。
+> 状态：P0、P1 已实施（23/66 任务）；P2–P5 规划中。2026-12-03 立项。
+> 本变更定义后端契约与实施任务；前端模型选择/批量管理界面由 `shortplayweb` 仓库按此契约另立 change。
 
 ## Why
 

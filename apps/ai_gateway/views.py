@@ -328,8 +328,8 @@ def provider_test(request, pk):
 def provider_models(request, pk):
     """GET /api/ai-gateway/providers/{id}/models/ — 拉取该供应商可用模型。
 
-    LLM（OpenAI 兼容 / Claude）实时拉取；IMAGE/TTS/VIDEO 返回静态已知清单。
-    始终可手动填 model_name 兜底。返回 {source, models, existing}。
+    LLM（OpenAI 兼容 / Claude / Gemini）实时拉取；IMAGE/TTS/VIDEO 返回静态已知清单。
+    始终可手动填 model_name 兜底。返回 {source, models, existing, existing_models, models_truncated}。
     """
     try:
         provider = AIProvider.objects.get(pk=pk)
@@ -343,20 +343,26 @@ def provider_models(request, pk):
 @api_view(["POST"])
 @permission_classes([IsAdminOnly])
 def import_provider_models(request, pk):
-    """POST /api/ai-gateway/providers/{id}/models/import/ — 批量导入模型为 AIModel。
+    """POST /api/ai-gateway/providers/{id}/models/import/ — 按显式选择导入模型。
 
-    body {model_names: [...]}；缺省导入全部「尚未导入」的已知/实时模型。
-    幂等：已存在的 model_name 跳过。返回 {imported, skipped}。
+    body 二选一：
+    - models: [{model_name, model_type, api_protocol?}]（推荐）
+    - model_names: [...]（兼容；按 provider 默认类型导入，warnings 含 legacy_default_type）
+    两者都缺失/为空返回 400 selection_required；已存在同名模型按类型/协议跳过或报冲突。
     """
     try:
         provider = AIProvider.objects.get(pk=pk)
     except AIProvider.DoesNotExist:
         return Response({"detail": "provider 不存在"}, status=status.HTTP_404_NOT_FOUND)
 
-    model_names = request.data.get("model_names")
-    if model_names is not None and not isinstance(model_names, list):
-        return Response({"detail": "model_names 必须是列表"}, status=status.HTTP_400_BAD_REQUEST)
-
-    from .model_catalog import import_provider_models as _import
-    result = _import(provider, model_names)
+    data = request.data if isinstance(request.data, dict) else {}
+    from .model_catalog import ModelImportError, import_provider_models as _import
+    try:
+        result = _import(
+            provider,
+            model_names=data.get("model_names"),
+            models=data.get("models"),
+        )
+    except ModelImportError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
     return Response(result)

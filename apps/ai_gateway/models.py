@@ -40,6 +40,11 @@ class AIProvider(models.Model):
         help_text="适配器实现标识，如 openai / deepseek / qwen / claude / dall_e / "
                   "sd_comfyui / flux / cosyvoice / azure_tts / kling / hailuo",
     )
+    api_protocol = models.CharField(
+        "默认协议", max_length=50, blank=True, null=True,
+        help_text="线协议标识（如 openai_chat / anthropic_messages / gemini_generate）；"
+                  "空表示按旧 adapter_type 别名解析。",
+    )
     base_url = models.URLField("API地址")
     api_key_encrypted = models.TextField(
         "平台API密钥", blank=True, default="",
@@ -148,6 +153,11 @@ class AIModel(models.Model):
     model_name = models.CharField("模型标识", max_length=200)
     display_name = models.CharField("显示名称", max_length=200)
     model_type = models.CharField("类型", max_length=20, choices=ModelType.choices)
+    api_protocol = models.CharField(
+        "模型协议", max_length=50, blank=True, null=True,
+        help_text="覆盖 provider 默认协议；空表示继承。聚合供应商按模型指定 "
+                  "openai_chat / openai_images / openai_audio_speech / openai_videos 等。",
+    )
     capabilities = models.JSONField("能力描述", default=dict)
     cost_config = models.JSONField("成本配置", default=dict)
     is_active = models.BooleanField("是否启用", default=True)

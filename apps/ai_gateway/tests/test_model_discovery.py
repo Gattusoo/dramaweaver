@@ -6,7 +6,7 @@ from django.test import SimpleTestCase
 from rest_framework.test import APITestCase
 import httpx
 
-from apps.ai_gateway.model_catalog import fetch_provider_models, KNOWN_MODELS
+from apps.ai_gateway.model_catalog import fetch_provider_models
 from apps.ai_gateway.models import AIModel, AIProvider
 from apps.creation.models import AgentConfig
 from apps.core.system.models import CustomUser, UserRole
@@ -198,6 +198,272 @@ class FetchProviderModelsTests(SimpleTestCase):
         self.assertEqual(result["models"], [])
 
 
+class DiscoverySuggestionTests(SimpleTestCase):
+    def _provider(self, **kwargs):
+        defaults = dict(
+            provider_type="LLM", adapter_type="openrouter",
+            base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+        defaults.update(kwargs)
+        return AIProvider(**defaults)
+
+    def test_mixed_modalities_suggestions(self):
+        provider = self._provider()
+
+        def handler(request):
+            return _json_response({"data": [
+                {"id": "text-model", "architecture": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"]}},
+                {"id": "image-model",
+                 "architecture": {"output_modalities": ["image"]}},
+                {"id": "video-model",
+                 "architecture": {"output_modalities": ["video"]}},
+                {"id": "tts-model",
+                 "architecture": {"output_modalities": ["speech"]}},
+                {"id": "agnes-2.5-flash"},
+                {"id": "text-embedding-3-small"},
+            ]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        rows = {m["model_name"]: m for m in result["models"]}
+
+        self.assertEqual(rows["text-model"]["suggested_model_type"], "LLM")
+        self.assertEqual(rows["text-model"]["model_type_source"], "upstream_metadata")
+        self.assertEqual(rows["text-model"]["confidence"], "high")
+        self.assertEqual(rows["text-model"]["suggested_protocol"], "openai_chat")
+        self.assertTrue(rows["text-model"]["capabilities"]["supports_vision"])
+
+        self.assertEqual(rows["image-model"]["suggested_model_type"], "IMAGE")
+        self.assertEqual(rows["image-model"]["suggested_protocol"], "openai_images")
+        self.assertEqual(rows["video-model"]["suggested_model_type"], "VIDEO")
+        self.assertEqual(rows["video-model"]["suggested_protocol"], "openai_videos")
+        self.assertEqual(rows["tts-model"]["suggested_model_type"], "TTS")
+        self.assertEqual(rows["tts-model"]["suggested_protocol"], "openai_audio_speech")
+
+        # 无法判断的模型保持 null，不静默填 LLM。
+        for name in ("agnes-2.5-flash", "text-embedding-3-small"):
+            self.assertIsNone(rows[name]["suggested_model_type"], name)
+            self.assertIsNone(rows[name]["model_type"], name)
+            self.assertIsNone(rows[name]["suggested_protocol"], name)
+            self.assertEqual(rows[name]["model_type_source"], "unknown", name)
+            self.assertEqual(rows[name]["confidence"], "none", name)
+
+        self.assertFalse(result["models_truncated"])
+
+    def test_name_heuristic_conservative(self):
+        provider = self._provider()
+
+        def handler(request):
+            return _json_response({"data": [
+                {"id": "gpt-4o"},
+                {"id": "gpt-image-1"},
+                {"id": "gpt-4o-mini-tts"},
+                {"id": "sora-2"},
+                {"id": "whisper-1"},
+                {"id": "some-random-model"},
+            ]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        rows = {m["model_name"]: m for m in result["models"]}
+        self.assertEqual(rows["gpt-4o"]["suggested_model_type"], "LLM")
+        self.assertEqual(rows["gpt-4o"]["model_type_source"], "name_heuristic")
+        self.assertEqual(rows["gpt-4o"]["confidence"], "low")
+        self.assertEqual(rows["gpt-image-1"]["suggested_model_type"], "IMAGE")
+        self.assertEqual(rows["gpt-4o-mini-tts"]["suggested_model_type"], "TTS")
+        self.assertEqual(rows["sora-2"]["suggested_model_type"], "VIDEO")
+        self.assertIsNone(rows["whisper-1"]["suggested_model_type"])
+        self.assertIsNone(rows["some-random-model"]["suggested_model_type"])
+
+    def test_static_suggestions_follow_adapter_protocol(self):
+        provider = AIProvider(adapter_type="flux", provider_type="IMAGE",
+                              base_url="https://api.bfl.ai", api_key_encrypted="k")
+        result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "static")
+        for row in result["models"]:
+            self.assertEqual(row["suggested_model_type"], "IMAGE")
+            self.assertEqual(row["suggested_protocol"], "bfl_async")
+            self.assertEqual(row["model_type_source"], "upstream_metadata")
+            self.assertEqual(row["confidence"], "high")
+
+    def test_gemini_catalog_maps_limits_and_skips_non_generative(self):
+        provider = AIProvider(
+            adapter_type="gemini", provider_type="LLM", api_protocol="gemini_generate",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key_encrypted="k")
+
+        def handler(request):
+            assert request.url.path == "/v1beta/models"
+            assert request.headers["x-goog-api-key"] == "k"
+            return _json_response({"models": [
+                {"name": "models/gemini-2.5-flash",
+                 "displayName": "Gemini 2.5 Flash",
+                 "inputTokenLimit": 1048576,
+                 "outputTokenLimit": 8192,
+                 "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/text-embedding-004",
+                 "supportedGenerationMethods": ["embedContent"]},
+            ]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        self.assertEqual(len(result["models"]), 1)
+        row = result["models"][0]
+        self.assertEqual(row["model_name"], "gemini-2.5-flash")
+        self.assertEqual(row["suggested_model_type"], "LLM")
+        self.assertEqual(row["suggested_protocol"], "gemini_generate")
+        self.assertEqual(row["model_type_source"], "upstream_metadata")
+        self.assertEqual(row["capabilities"]["context_window"], 1048576)
+        self.assertEqual(row["capabilities"]["limits"],
+                         {"context_window": 1048576, "max_output_tokens": 8192})
+
+
+class LivePaginationTests(SimpleTestCase):
+    def _anthropic_provider(self):
+        return AIProvider(
+            adapter_type="claude", provider_type="LLM",
+            base_url="https://api.anthropic.com/v1", api_key_encrypted="k")
+
+    def _gemini_provider(self):
+        return AIProvider(
+            adapter_type="gemini", provider_type="LLM", api_protocol="gemini_generate",
+            base_url="https://generativelanguage.googleapis.com",
+            api_key_encrypted="k")
+
+    def test_anthropic_pagination_and_headers(self):
+        provider = self._anthropic_provider()
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            assert request.url.path == "/v1/models"  # base /v1 去重
+            assert request.headers["x-api-key"] == "k"
+            assert request.headers["anthropic-version"] == "2023-06-01"
+            after_id = request.url.params.get("after_id")
+            if not after_id:
+                return _json_response({
+                    "data": [{"id": "a"}, {"id": "b"}],
+                    "has_more": True, "last_id": "b"})
+            assert after_id == "b"
+            return _json_response({
+                "data": [{"id": "c"}], "has_more": False, "last_id": "c"})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual([m["model_name"] for m in result["models"]], ["a", "b", "c"])
+        self.assertFalse(result["models_truncated"])
+        self.assertEqual(len(calls), 2)
+
+    def test_anthropic_stops_at_max_pages_and_marks_truncated(self):
+        provider = self._anthropic_provider()
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            index = len(calls)
+            return _json_response({
+                "data": [{"id": f"m-{index}"}],
+                "has_more": True, "last_id": f"m-{index}"})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(result["models"]), 4)
+        self.assertTrue(result["models_truncated"])
+
+    def test_anthropic_exact_cap_without_next_page_not_truncated(self):
+        provider = self._anthropic_provider()
+
+        def handler(request):
+            return _json_response({
+                "data": [{"id": f"m-{i}"} for i in range(200)],
+                "has_more": False, "last_id": "m-199"})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(len(result["models"]), 200)
+        self.assertFalse(result["models_truncated"])
+
+    def test_anthropic_over_cap_marks_truncated(self):
+        provider = self._anthropic_provider()
+
+        def handler(request):
+            return _json_response({
+                "data": [{"id": f"m-{i}"} for i in range(201)],
+                "has_more": False, "last_id": "m-200"})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(len(result["models"]), 200)
+        self.assertTrue(result["models_truncated"])
+
+    def test_gemini_pagination(self):
+        provider = self._gemini_provider()
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            assert request.url.path == "/v1beta/models"
+            assert request.headers["x-goog-api-key"] == "k"
+            token = request.url.params.get("pageToken")
+            if not token:
+                return _json_response({
+                    "models": [{"name": "models/gemini-a",
+                                "supportedGenerationMethods": ["generateContent"]}],
+                    "nextPageToken": "t1"})
+            assert token == "t1"
+            return _json_response({
+                "models": [{"name": "models/gemini-b",
+                            "supportedGenerationMethods": ["generateContent"]}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual([m["model_name"] for m in result["models"]],
+                         ["gemini-a", "gemini-b"])
+        self.assertFalse(result["models_truncated"])
+        self.assertEqual(len(calls), 2)
+
+    def test_gemini_stops_at_max_pages_and_marks_truncated(self):
+        provider = self._gemini_provider()
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            index = len(calls)
+            return _json_response({
+                "models": [{"name": f"models/gemini-{index}",
+                            "supportedGenerationMethods": ["generateContent"]}],
+                "nextPageToken": f"t{index}"})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(result["models"]), 4)
+        self.assertTrue(result["models_truncated"])
+
+    def test_openai_exact_and_over_cap(self):
+        provider = AIProvider(adapter_type="openai", provider_type="LLM",
+                              base_url="https://api.openai.com/v1", api_key_encrypted="k")
+
+        def exact_handler(request):
+            return _json_response({"data": [{"id": f"m-{i}"} for i in range(200)]})
+
+        with _CatalogClientPatcher(exact_handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(len(result["models"]), 200)
+        self.assertFalse(result["models_truncated"])
+
+        def over_handler(request):
+            return _json_response({"data": [{"id": f"m-{i}"} for i in range(201)]})
+
+        with _CatalogClientPatcher(over_handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(len(result["models"]), 200)
+        self.assertTrue(result["models_truncated"])
+
+
 class ProviderModelsAPITests(APITestCase):
     def setUp(self):
         self.admin = CustomUser.objects.create_user(
@@ -232,6 +498,15 @@ class ProviderModelsAPITests(APITestCase):
         resp = self.client.post(f"/api/ai-gateway/providers/{provider.pk}/models/import/",
                                 {"model_names": ["kling-v1"]}, format="json")
         self.assertEqual(resp.status_code, 403)
+
+    def test_requires_authentication(self):
+        provider = self._kling_provider()
+        self.client.force_authenticate(None)
+        resp = self.client.get(f"/api/ai-gateway/providers/{provider.pk}/models/")
+        self.assertEqual(resp.status_code, 401)
+        resp = self.client.post(f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+                                {"model_names": ["kling-v1"]}, format="json")
+        self.assertEqual(resp.status_code, 401)
 
     def test_import_creates_models(self):
         provider = self._kling_provider()
@@ -291,13 +566,261 @@ class ProviderModelsAPITests(APITestCase):
         self.assertEqual(m.model_type, "VIDEO")
         self.assertEqual(m.display_name, "kling-custom-x")
 
-    def test_import_default_imports_all_known(self):
+    def test_import_requires_explicit_selection(self):
         provider = self._kling_provider()
         self.client.force_authenticate(self.admin)
-        resp = self.client.post(f"/api/ai-gateway/providers/{provider.pk}/models/import/", {}, format="json")
+        url = f"/api/ai-gateway/providers/{provider.pk}/models/import/"
+        for body in ({}, {"models": []}, {"model_names": []}):
+            resp = self.client.post(url, body, format="json")
+            self.assertEqual(resp.status_code, 400, body)
+            self.assertTrue(str(resp.data["detail"]).startswith("selection_required:"), body)
+        self.assertEqual(AIModel.objects.filter(provider=provider).count(), 0)
+
+    def test_import_empty_models_channel_shape(self):
+        provider = self._kling_provider()
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post(
+            f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+            {"models": []}, format="json")
+        self.assertEqual(set(resp.data.keys()), {"detail"})
+        self.assertNotIn("code", resp.data)
+
+    def test_import_explicit_models_mixed_protocols(self):
+        provider = AIProvider.objects.create(
+            name="聚合供应商", provider_type="LLM", adapter_type="openrouter",
+            base_url="https://openrouter.ai/api/v1", api_key_encrypted="k", priority=1)
+        self.client.force_authenticate(self.admin)
+
+        def handler(request):
+            return _json_response({"data": [
+                {"id": "agnes-2.5-flash"},
+                {"id": "agnes-image-2.1-flash",
+                 "architecture": {"output_modalities": ["image"]}},
+                {"id": "agnes-tts-model",
+                 "architecture": {"output_modalities": ["speech"]}},
+            ]})
+
+        with _CatalogClientPatcher(handler):
+            resp = self.client.post(
+                f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+                {"models": [
+                    {"model_name": "agnes-2.5-flash", "model_type": "LLM",
+                     "api_protocol": "openai_chat"},
+                    {"model_name": "agnes-image-2.1-flash", "model_type": "IMAGE",
+                     "api_protocol": "openai_images"},
+                ]},
+                format="json")
         self.assertEqual(resp.status_code, 200)
-        expected = {m["model_name"] for m in KNOWN_MODELS["kling"]}
-        self.assertEqual(set(resp.data["imported"]), expected)
+        self.assertEqual(set(resp.data["imported"]),
+                         {"agnes-2.5-flash", "agnes-image-2.1-flash"})
+        self.assertFalse(AIModel.objects.filter(
+            provider=provider, model_name="agnes-tts-model").exists())
+        rows = {m.model_name: m for m in AIModel.objects.filter(provider=provider)}
+        self.assertEqual(rows["agnes-2.5-flash"].model_type, "LLM")
+        self.assertEqual(rows["agnes-2.5-flash"].api_protocol, "openai_chat")
+        self.assertEqual(rows["agnes-image-2.1-flash"].model_type, "IMAGE")
+        self.assertEqual(rows["agnes-image-2.1-flash"].api_protocol, "openai_images")
+
+    def test_import_explicit_inherits_provider_protocol(self):
+        provider = AIProvider.objects.create(
+            name="可灵", provider_type="VIDEO", adapter_type="kling",
+            api_protocol="kling_async", base_url="https://api.klingai.com",
+            api_key_encrypted="ak:sk", priority=1)
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post(
+            f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+            {"models": [{"model_name": "kling-custom", "model_type": "VIDEO"}]},
+            format="json")
+        self.assertEqual(resp.status_code, 200)
+        model = AIModel.objects.get(provider=provider, model_name="kling-custom")
+        self.assertIsNone(model.api_protocol)
+        from apps.ai_gateway.protocols import resolve_model_protocol
+        self.assertEqual(resolve_model_protocol(provider, model), "kling_async")
+
+    def test_import_legacy_warns_default_type(self):
+        provider = self._kling_provider()
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post(
+            f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+            {"model_names": ["kling-v1"]}, format="json")
+        self.assertIn("legacy_default_type", resp.data["warnings"])
+        self.assertFalse(resp.data["conflicts"])
+
+    def test_import_conflicts_do_not_overwrite(self):
+        provider = self._kling_provider()
+        existing = AIModel.objects.create(
+            provider=provider, model_name="kling-v1", display_name="可灵 V1",
+            model_type="VIDEO", api_protocol=None)
+        self.client.force_authenticate(self.admin)
+        url = f"/api/ai-gateway/providers/{provider.pk}/models/import/"
+
+        resp = self.client.post(url, {"models": [
+            {"model_name": "kling-v1", "model_type": "IMAGE",
+             "api_protocol": "openai_images"},
+        ]}, format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["imported"], [])
+        self.assertEqual(len(resp.data["conflicts"]), 1)
+        self.assertEqual(resp.data["conflicts"][0]["model_name"], "kling-v1")
+        existing.refresh_from_db()
+        self.assertEqual(existing.model_type, "VIDEO")
+        self.assertIsNone(existing.api_protocol)
+
+        # 同为 VIDEO 但协议不同也不静默覆盖。
+        resp = self.client.post(url, {"models": [
+            {"model_name": "kling-v1", "model_type": "VIDEO",
+             "api_protocol": "openai_videos"},
+        ]}, format="json")
+        self.assertEqual(len(resp.data["conflicts"]), 1)
+        existing.refresh_from_db()
+        self.assertIsNone(existing.api_protocol)
+
+    def test_import_protocol_capability_mismatch_400(self):
+        provider = self._kling_provider()
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post(
+            f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+            {"models": [{"model_name": "bad", "model_type": "LLM",
+                         "api_protocol": "openai_images"}]},
+            format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertTrue(str(resp.data["detail"]).startswith(
+            "protocol_capability_mismatch:"))
+        self.assertFalse(AIModel.objects.filter(model_name="bad").exists())
+
+    def test_import_inherited_provider_protocol_family_mismatch_400(self):
+        provider = AIProvider.objects.create(
+            name="LLM 聚合", provider_type="LLM", adapter_type="openrouter",
+            api_protocol="openai_chat",
+            base_url="https://openrouter.ai/api/v1",
+            api_key_encrypted="k", priority=1)
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post(
+            f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+            {"models": [{"model_name": "gpt-image-1", "model_type": "IMAGE"}]},
+            format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data["detail"].split(":", 1)[0],
+                         "protocol_capability_mismatch")
+        self.assertIn("provider 默认协议", resp.data["detail"])
+        self.assertFalse(AIModel.objects.filter(model_name="gpt-image-1").exists())
+
+    def test_import_invalid_gemini_model_name_400(self):
+        provider = AIProvider.objects.create(
+            name="Gemini 原生", provider_type="LLM", adapter_type="gemini",
+            api_protocol="gemini_generate",
+            base_url="https://generativelanguage.googleapis.com",
+            api_key_encrypted="k", priority=1)
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post(
+            f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+            {"models": [{"model_name": "../admin", "model_type": "LLM",
+                         "api_protocol": "gemini_generate"}]},
+            format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertTrue(str(resp.data["detail"]).startswith("invalid_model_name:"))
+        self.assertEqual(AIModel.objects.filter(provider=provider).count(), 0)
+
+    def test_import_counts_match_database(self):
+        provider = self._kling_provider()
+        AIModel.objects.create(
+            provider=provider, model_name="kling-v1", display_name="可灵 V1",
+            model_type="VIDEO")
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post(
+            f"/api/ai-gateway/providers/{provider.pk}/models/import/",
+            {"models": [
+                {"model_name": "kling-v1", "model_type": "VIDEO"},
+                {"model_name": "kling-v2", "model_type": "VIDEO"},
+                {"model_name": "kling-v2", "model_type": "VIDEO"},
+            ]},
+            format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["imported"], ["kling-v2"])
+        self.assertEqual(resp.data["skipped"], ["kling-v1", "kling-v2"])
+        self.assertEqual(resp.data["failed"], [])
+        self.assertEqual(resp.data["conflicts"], [])
+        self.assertEqual(AIModel.objects.filter(provider=provider).count(), 2)
+
+    def test_models_endpoint_exposes_existing_models(self):
+        provider = self._kling_provider()
+        AIModel.objects.create(
+            provider=provider, model_name="kling-v1", display_name="可灵 V1",
+            model_type="VIDEO", api_protocol="kling_async", is_active=False)
+        self.client.force_authenticate(self.admin)
+        resp = self.client.get(f"/api/ai-gateway/providers/{provider.pk}/models/")
+        self.assertEqual(resp.data["existing"], ["kling-v1"])
+        self.assertEqual(resp.data["existing_models"], [{
+            "model_name": "kling-v1",
+            "model_type": "VIDEO",
+            "api_protocol": "kling_async",
+            "is_active": False,
+        }])
+        self.assertFalse(resp.data["models_truncated"])
+
+
+class ProtocolFieldAPITests(APITestCase):
+    def setUp(self):
+        self.admin = CustomUser.objects.create_user(
+            username="protoadmin", password="Passw0rd!123", is_platform_admin=True)
+        self.client.force_authenticate(self.admin)
+
+    def test_provider_protocol_family_mismatch_detail_string(self):
+        resp = self.client.post("/api/ai-providers/", {
+            "name": "错配供应商",
+            "provider_type": "LLM",
+            "adapter_type": "openai",
+            "api_protocol": "openai_images",
+            "base_url": "https://api.openai.com/v1",
+            "visibility": "platform",
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIsInstance(resp.data["detail"], str)
+        self.assertTrue(resp.data["detail"].startswith("protocol_capability_mismatch:"))
+
+    def test_provider_type_patch_revalidates_existing_protocol(self):
+        provider = AIProvider.objects.create(
+            name="LLM 供应商", provider_type="LLM", adapter_type="openai",
+            api_protocol="openai_chat",
+            base_url="https://api.openai.com/v1", api_key_encrypted="k", priority=1)
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider.pk}/",
+            {"provider_type": "IMAGE"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIsInstance(resp.data["detail"], str)
+        self.assertTrue(resp.data["detail"].startswith("protocol_capability_mismatch:"))
+
+    def test_model_protocol_field_read_write_and_mismatch(self):
+        provider = AIProvider.objects.create(
+            name="聚合", provider_type="IMAGE", adapter_type="dall_e",
+            base_url="https://api.openai.com/v1", api_key_encrypted="k", priority=1)
+        resp = self.client.post("/api/ai-models/", {
+            "provider": provider.pk,
+            "model_name": "gpt-image-1",
+            "display_name": "GPT Image 1",
+            "model_type": "IMAGE",
+            "api_protocol": "openai_images",
+        }, format="json")
+        self.assertEqual(resp.status_code, 201)
+        model_id = resp.data["id"]
+        detail = self.client.get(f"/api/ai-models/{model_id}/")
+        self.assertEqual(detail.data["api_protocol"], "openai_images")
+
+        resp = self.client.patch(
+            f"/api/ai-models/{model_id}/", {"api_protocol": ""}, format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.data["api_protocol"])
+
+        resp = self.client.post("/api/ai-models/", {
+            "provider": provider.pk,
+            "model_name": "bad-image-protocol",
+            "display_name": "Bad",
+            "model_type": "IMAGE",
+            "api_protocol": "openai_chat",
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIsInstance(resp.data["detail"], str)
+        self.assertTrue(resp.data["detail"].startswith("protocol_capability_mismatch:"))
 
 
 class GatewayVideoIntegrationTests(SimpleTestCase):
