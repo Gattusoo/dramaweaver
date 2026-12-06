@@ -162,6 +162,7 @@ Harness engineering 指围绕 agent 的环境与反馈回路，而不只是提�
 | 29 | 防提前宣告：外部化终止判定 + 三层校验 + 可操作错误反馈 | R3/R8.5/R10 三态 + 合取门禁（`--runtime` 全层任一 error 即失败）+ gate 消息带修复指导 + metrics evidence（D-026/027）；「临时资源清理」信号无事故证据不加 | ✅ | 保持；归档 metrics record 建议带 `--run-tests`（D-027） |
 | 30 | 跑通完整流程才算真正验证（架构边界先行 + e2e 层 + 审查反馈提升） | `CROSS_APP_RULES` 机械执行 + e2e 套件（dual_mode/creator_flow_smoke）+ 三要素消息；审查→检查升格通道 2026-12-06 成文（D-028，pitfalls 两级处置） | ✅ | 保持；月度复盘统计升格条数 |
 | 31 | 可观测性（信号采集/冲刺合同/评分/OTel） | 信号=metrics 脚本采集（D-026/027）+ bootstrap 环境节；冲刺合同=四件套（Non-goals 13/13）+ validate --strict + fresh-eyes，强于自由格式合同；评分=三态+metrics 计数（R-010 拒主观等级）；OTel=R-011 拒（jsonl 已结构化，无 Jaeger 诉求） | ✅/⛔ | 保持；无新落地 |
+| 32 | 会话结束交接（清洁状态/双模式清理/质量文档/定期简化/幂等/高吞吐合并） | 清洁状态=Stop hook 机械实例（audit error→exit 2）+ R3/R8.5；双模式=每轮 audit+R2 提交 / 月度复盘六问；质量文档=inventory+ledger+metrics 已承担（拒双源）；定期简化=复盘六问含防膨胀（拒禁用实验：无基准集）；幂等=脚本 check=False 天然幂等；高吞吐=前提不成立（单人+R8 冲突，D-029） | ✅/⛔ | 保持；无新落地 |
 
 ## 4. 建议路线图（按投入产出排序）
 
