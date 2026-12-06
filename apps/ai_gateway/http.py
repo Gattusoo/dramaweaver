@@ -55,9 +55,9 @@ def _peer_of(response) -> tuple | None:
         return None
 
 
-def _check_response_peer(provider, response) -> None:
+def _check_response_peer(provider, response, *, allow_whitelist: bool = True) -> None:
     """白名单豁免时跳过 peer 校验；否则按响应 URL 的 host 校验真实对端 IP。"""
-    if _provider_whitelisted(provider):
+    if allow_whitelist and _provider_whitelisted(provider):
         return
     host = (response.url.host or "").lower()
     check_peer(host, _peer_of(response))
@@ -71,22 +71,25 @@ def _next_location(response) -> str:
     return str(nxt.url)
 
 
-def safe_request(provider, method: str, url: str, *, timeout: float | None = None, **kw) -> httpx.Response:
+def safe_request(provider, method: str, url: str, *, timeout: float | None = None,
+                 allow_whitelist: bool = True, **kw) -> httpx.Response:
     """非流式安全请求：连接前 check_url、连接后 check_peer、禁自动重定向 + 逐跳校验。
 
     - 白名单 provider 直接放行（不走 check_url/check_peer）
+    - ``allow_whitelist=False`` 时即使 host 命中白名单也执行同一公网校验
+      （未保存探测等临时目标不得借白名单豁免）
     - 其余场景：每一跳（含首跳与所有 3xx 重定向）都做 check_url + check_peer
     - 超过 _MAX_REDIRECTS 次重定向抛 UnsafeURLError
     - 调用方自行 resp.raise_for_status() 与 resp.json()/resp.content
     """
-    whitelisted = _provider_whitelisted(provider)
+    whitelisted = allow_whitelist and _provider_whitelisted(provider)
     current = url
     for _ in range(_MAX_REDIRECTS + 1):
         if not whitelisted:
             check_url(current)
         with httpx.Client(timeout=timeout, follow_redirects=False) as client:
             resp = client.request(method, current, **kw)
-            _check_response_peer(provider, resp)
+            _check_response_peer(provider, resp, allow_whitelist=allow_whitelist)
             if resp.is_redirect:
                 current = _next_location(resp)
                 continue
@@ -95,7 +98,8 @@ def safe_request(provider, method: str, url: str, *, timeout: float | None = Non
 
 
 @contextmanager
-def safe_stream(provider, method: str, url: str, *, timeout: float | None = None, **kw):
+def safe_stream(provider, method: str, url: str, *, timeout: float | None = None,
+                allow_whitelist: bool = True, **kw):
     """流式安全请求：与 safe_request 同型，但返回 response context manager。
 
     用法：
@@ -107,13 +111,13 @@ def safe_stream(provider, method: str, url: str, *, timeout: float | None = None
     校验时机：拿到响应头后立即 check_peer（读响应体前），与 `_download` 同型；
     重定向逐跳校验在拿到最终非 3xx 响应前完成。
     """
-    whitelisted = _provider_whitelisted(provider)
+    whitelisted = allow_whitelist and _provider_whitelisted(provider)
     current = url
     for _ in range(_MAX_REDIRECTS + 1):
         if not whitelisted:
             check_url(current)
         with httpx.stream(method, current, timeout=timeout, follow_redirects=False, **kw) as resp:
-            _check_response_peer(provider, resp)
+            _check_response_peer(provider, resp, allow_whitelist=allow_whitelist)
             if resp.is_redirect:
                 current = _next_location(resp)
                 continue
