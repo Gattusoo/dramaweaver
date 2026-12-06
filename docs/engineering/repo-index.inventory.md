@@ -1,6 +1,6 @@
 # 仓库机械清单（自动生成，勿手改）
 
-> 生成时间：2026-12-04 23:24　|　git HEAD：`0eb2088`
+> 生成时间：2026-12-05 10:39　|　git HEAD：`6f237ea`
 > 生成命令：`python scripts/repo_index.py --write`
 > 语义索引（职责/接缝/改动配方）见 `docs/engineering/repo-index.md`。
 
@@ -161,8 +161,8 @@
 
 ## apps/creation
 
-- 生产代码：104 文件 / 32,906 行
-- 测试模块：70
+- 生产代码：106 文件 / 33,141 行
+- 测试模块：71
 - 迁移：34（最新 `0034_alter_taskrecord_status_assistantapproval.py`）
 
 ### (根)
@@ -210,6 +210,7 @@
 | `proposal_ops.py` | 208 |
 | `vision.py` | 205 |
 | `consumers.py` | 167 |
+| `tool_eval.py` | 155 |
 | `trust.py` | 147 |
 | `trace.py` | 130 |
 | `inspiration.py` | 117 |
@@ -252,6 +253,7 @@
 | `seed_official_tools.py` | 253 |
 | `run_local_worker.py` | 206 |
 | `seed_skill_library.py` | 153 |
+| `eval_assistant_tools.py` | 80 |
 | `__init__.py` | 0 |
 
 ### models/
@@ -331,7 +333,7 @@
 
 ### 测试模块
 
-`test_agent_config_model_refs.py`, `test_agent_feedback_inspiration.py`, `test_agent_review.py`, `test_api_conventions.py`, `test_approvals.py`, `test_asset_download.py`, `test_asset_generation_optimization.py`, `test_assistant.py`, `test_assistant_harness.py`, `test_assistant_prereqs.py`, `test_assistant_toolset.py`, `test_auto_advance_gate.py`, `test_billing_wiring.py`, `test_canvas_board.py`, `test_change_sets.py`, `test_code_review_max.py`, `test_compact_permission.py`, `test_compaction.py`, `test_cost_estimator.py`, `test_creator_flow.py`, `test_creator_flow_smoke.py`, `test_derivatives_style.py`, `test_director_stage.py`, `test_e2e_dual_mode.py`, `test_evaluation.py`, `test_ffmpeg_quality.py`, `test_gen_params.py`, `test_generation_spec.py`, `test_harness_contracts.py`, `test_integration_fixes.py`, `test_learning.py`, `test_llm_text.py`, `test_local_worker.py`, `test_media.py`, `test_membership.py`, `test_membership_static.py`, `test_memory_layers.py`, `test_multi_agent.py`, `test_novel_adaptation.py`, `test_novel_workspace.py`, `test_pipeline.py`, `test_pipeline_awareness.py`, `test_planning.py`, `test_policy.py`, `test_preview.py`, `test_preview_redo.py`, `test_production.py`, `test_project_memory.py`, `test_proposal_tree.py`, `test_rbac.py`, `test_realtime_events.py`, `test_recovery_health.py`, `test_rendition.py`, `test_review_backlog.py`, `test_review_fixes.py`, `test_run_journal.py`, `test_run_spec.py`, `test_script_draft.py`, `test_script_layout.py`, `test_session_tree.py`, `test_skills.py`, `test_timeline_editing.py`, `test_tool_marketplace.py`, `test_tool_registry.py`, `test_tool_registry_runner.py`, `test_trust_autonomy.py`, `test_vision.py`, `test_workspace_export.py`, `test_workspace_manifest.py`, `tests.py`
+`test_agent_config_model_refs.py`, `test_agent_feedback_inspiration.py`, `test_agent_review.py`, `test_api_conventions.py`, `test_approvals.py`, `test_asset_download.py`, `test_asset_generation_optimization.py`, `test_assistant.py`, `test_assistant_harness.py`, `test_assistant_prereqs.py`, `test_assistant_tool_eval.py`, `test_assistant_toolset.py`, `test_auto_advance_gate.py`, `test_billing_wiring.py`, `test_canvas_board.py`, `test_change_sets.py`, `test_code_review_max.py`, `test_compact_permission.py`, `test_compaction.py`, `test_cost_estimator.py`, `test_creator_flow.py`, `test_creator_flow_smoke.py`, `test_derivatives_style.py`, `test_director_stage.py`, `test_e2e_dual_mode.py`, `test_evaluation.py`, `test_ffmpeg_quality.py`, `test_gen_params.py`, `test_generation_spec.py`, `test_harness_contracts.py`, `test_integration_fixes.py`, `test_learning.py`, `test_llm_text.py`, `test_local_worker.py`, `test_media.py`, `test_membership.py`, `test_membership_static.py`, `test_memory_layers.py`, `test_multi_agent.py`, `test_novel_adaptation.py`, `test_novel_workspace.py`, `test_pipeline.py`, `test_pipeline_awareness.py`, `test_planning.py`, `test_policy.py`, `test_preview.py`, `test_preview_redo.py`, `test_production.py`, `test_project_memory.py`, `test_proposal_tree.py`, `test_rbac.py`, `test_realtime_events.py`, `test_recovery_health.py`, `test_rendition.py`, `test_review_backlog.py`, `test_review_fixes.py`, `test_run_journal.py`, `test_run_spec.py`, `test_script_draft.py`, `test_script_layout.py`, `test_session_tree.py`, `test_skills.py`, `test_timeline_editing.py`, `test_tool_marketplace.py`, `test_tool_registry.py`, `test_tool_registry_runner.py`, `test_trust_autonomy.py`, `test_vision.py`, `test_workspace_export.py`, `test_workspace_manifest.py`, `tests.py`
 
 ## apps/distribution
 
@@ -619,6 +621,65 @@
 | 511 | H2 | 10. 附录：返工事件索引 |
 | 540 | H2 | 11. 复访触发 |
 
+### docs/engineering/harness-engineering-review-2026-12.md
+
+| 行 | 级别 | 标题 |
+|---:|---|---|
+| 11 | H2 | 0. 一句话结论 |
+| 15 | H2 | 1. 范围与定义 |
+| 28 | H2 | 2. 外部实践摘要 |
+| 30 | H3 | 2.1 OpenAI：Harness Engineering |
+| 44 | H3 | 2.2 Anthropic：Effective Harnesses for Long-Running Agents |
+| 56 | H3 | 2.3 Anthropic：Context Engineering |
+| 69 | H3 | 2.4 Anthropic：Building Effective Agents / Writing Tools for Agents |
+| 77 | H3 | 2.5 Claude Code 官方最佳实践 |
+| 87 | H3 | 2.6 GitHub Spec Kit：Spec-driven development |
+| 94 | H3 | 2.7 12-Factor Agents |
+| 100 | H3 | 2.8 AGENTS.md 与 OpenAI Codex harness |
+| 107 | H3 | 2.9 Anthropic 多智能体研究系统 |
+| 114 | H3 | 2.10 Claude Code memory / skills / subagents 机制补充 |
+| 123 | H2 | 3. 对照矩阵：本项目现状 |
+| 146 | H3 | 3.1 第二轮补充对照（2026-12-05） |
+| 163 | H2 | 4. 建议路线图（按投入产出排序） |
+| 167 | H3 | P0：低成本、直接补缺口（建议本周） |
+| 188 | H3 | P1：一到两周（2026-12-05 已实施） |
+| 196 | H3 | P2：可选 |
+| 202 | H3 | 4.1 逐项落地清单 |
+| 217 | H2 | 5. 不建议照搬的内容 |
+| 231 | H2 | 6. 衡量是否变好 |
+| 244 | H2 | 7. 复访触发 |
+| 251 | H2 | Sources |
+
+### docs/engineering/spec-review-process.md
+
+| 行 | 级别 | 标题 |
+|---:|---|---|
+| 8 | H2 | 1. 目的 |
+| 16 | H2 | 2. 角色与边界 |
+| 27 | H2 | 3. 流程 |
+| 36 | H2 | 4. fail-closed 覆盖矩阵 |
+| 56 | H2 | 5. 审查输出格式 |
+| 74 | H2 | 6. 已实施 change 的追溯原则 |
+| 86 | H2 | 7. 维护 |
+
+### docs/engineering/harness-metrics.md
+
+| 行 | 级别 | 标题 |
+|---:|---|---|
+| 7 | H2 | 1. 记录什么 |
+| 17 | H2 | 2. 用法 |
+| 34 | H2 | 3. 月度复盘问题 |
+| 43 | H2 | 4. 约束 |
+
+### docs/engineering/assistant-tool-eval.md
+
+| 行 | 级别 | 标题 |
+|---:|---|---|
+| 7 | H2 | 1. 任务集 |
+| 18 | H2 | 2. 使用 |
+| 31 | H2 | 3. 指标 |
+| 41 | H2 | 4. 维护 |
+
 ### docs/harness/README.md
 
 | 行 | 级别 | 标题 |
@@ -645,31 +706,32 @@
 | 行 | 级别 | 标题 |
 |---:|---|---|
 | 6 | H2 | 决策索引 |
-| 31 | H2 | 2026-11-29 建立经验库与首轮决策 |
-| 33 | H3 | D-001 采用“提案优先 + 执行审批”双通道 |
-| 40 | H3 | D-002 事件日志先于实时流 |
-| 47 | H3 | D-003 RunSpec 先 JSON 后表 |
-| 54 | H3 | D-004 工具 profile 默认关闭，先影子观测 |
-| 61 | H3 | D-005 P3 网页不采用 PTY |
-| 68 | H3 | D-006 学习技能默认不自动激活 |
-| 75 | H3 | D-007 MCP 先 allowlist，不做市场 |
-| 82 | H3 | D-008 不把 coding agent 的运行时拓扑直接搬进短剧 |
-| 89 | H3 | D-009 P0-2 并入 P1-2，RunSpec 改存 AssistantRun |
-| 96 | H3 | D-010 事件日志、恢复与幂等的边界 |
-| 103 | H3 | D-011 单一提问入口，升级 `ask_user` 而不新增第二工具 |
-| 110 | H3 | D-012 计划在轮次开始可见，运行中不重建 system prompt |
-| 117 | H3 | D-013 步骤绑定只用于 execute 副作用工具 |
-| 124 | H3 | D-014 计划工具必须进 manifest 与模式工具面 |
-| 131 | H3 | D-015 计划跟踪与自动规划解耦 |
-| 138 | H3 | D-016 暂停态统一接入生命周期，计划拒绝继续规划 |
-| 145 | H3 | D-017 语义计划、进度投影、revision 历史三层存储 |
-| 152 | H3 | D-018 宿主 outcome 终止，暂停工具独占批次 |
-| 159 | H3 | D-019 保留 TTS 为创作必需，视频原生音频暂作后续可选能力 |
-| 166 | H3 | D-020 TTS 改为可选能力（取代 D-019 的“必需”结论） |
-| 175 | H2 | 拒绝/暂缓清单 |
-| 198 | H2 | 卡片状态变更 |
-| 208 | H2 | 复访记录 |
-| 217 | H2 | 变更日志 |
+| 32 | H2 | 2026-11-29 建立经验库与首轮决策 |
+| 34 | H3 | D-001 采用“提案优先 + 执行审批”双通道 |
+| 41 | H3 | D-002 事件日志先于实时流 |
+| 48 | H3 | D-003 RunSpec 先 JSON 后表 |
+| 55 | H3 | D-004 工具 profile 默认关闭，先影子观测 |
+| 62 | H3 | D-005 P3 网页不采用 PTY |
+| 69 | H3 | D-006 学习技能默认不自动激活 |
+| 76 | H3 | D-007 MCP 先 allowlist，不做市场 |
+| 83 | H3 | D-008 不把 coding agent 的运行时拓扑直接搬进短剧 |
+| 90 | H3 | D-009 P0-2 并入 P1-2，RunSpec 改存 AssistantRun |
+| 97 | H3 | D-010 事件日志、恢复与幂等的边界 |
+| 104 | H3 | D-011 单一提问入口，升级 `ask_user` 而不新增第二工具 |
+| 111 | H3 | D-012 计划在轮次开始可见，运行中不重建 system prompt |
+| 118 | H3 | D-013 步骤绑定只用于 execute 副作用工具 |
+| 125 | H3 | D-014 计划工具必须进 manifest 与模式工具面 |
+| 132 | H3 | D-015 计划跟踪与自动规划解耦 |
+| 139 | H3 | D-016 暂停态统一接入生命周期，计划拒绝继续规划 |
+| 146 | H3 | D-017 语义计划、进度投影、revision 历史三层存储 |
+| 153 | H3 | D-018 宿主 outcome 终止，暂停工具独占批次 |
+| 160 | H3 | D-019 保留 TTS 为创作必需，视频原生音频暂作后续可选能力 |
+| 167 | H3 | D-020 TTS 改为可选能力（取代 D-019 的“必需”结论） |
+| 174 | H3 | D-021 将 fresh-eyes spec 审查流程固化为仓库文档与门禁 |
+| 183 | H2 | 拒绝/暂缓清单 |
+| 206 | H2 | 卡片状态变更 |
+| 216 | H2 | 复访记录 |
+| 225 | H2 | 变更日志 |
 
 ### docs/harness/experience-cards.md
 

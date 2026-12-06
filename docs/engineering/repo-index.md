@@ -14,7 +14,8 @@
 | 某功能的入口文件 | 本文件 §4 关键接缝、§5 改动配方 |
 | 全部文件、行数、测试模块、迁移、路由、开关 | `repo-index.inventory.md` |
 | 行为契约 / Scenario | `openspec/specs/<domain>/<capability>/spec.md`；实施中看 `openspec/changes/<change>/` |
-| 工程规则 / 门禁 / 归档条件 | `CLAUDE.md`（R1–R10） |
+| 工程规则 / 门禁 / 归档条件 | `CLAUDE.md`（R0–R10） |
+| **实施坑（写代码/测试前查）** | [`docs/engineering/implementation-pitfalls.md`](implementation-pitfalls.md)（跨变更"复用必读"，实施中发现新坑回写） |
 | 文档怎么读（任务 → 文档 → 章节） | `docs/README.md` |
 | API 端点契约 | `docs/API.md` + 对应 serializer（先读顶部阅读索引） |
 

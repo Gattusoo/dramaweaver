@@ -1,89 +1,60 @@
-# CLAUDE.md — 项目工作规则（DramaWeaver / ShortPlayGenerating 后端）
+# CLAUDE.md — DramaWeaver / ShortPlayGenerating（后端）
 
-> 每次会话自动加载。只放“每次都需要”的事实：命令、约定、布局、always-do 规则。
-> 多步流程与条件清单在 `.claude/skills/backend-change-quality-gate/references/` 与 `docs/`；本文件不重复。
-> 维护方式见 §5。行为与代码冲突时以 OpenSpec 主 spec 为准。
+> 每次会话自动加载。只放**每次都需要**且**无法从代码推断**的事实：技术栈与架构约定、验证命令、仓库边界、硬约束、入口地图。
+> 行为规则的**执行清单**在 `.claude/skills/backend-change-quality-gate/references/`（按需加载）；子系统专属规则在 `.claude/rules/`（按路径加载）；本文件不重复。
+> 维护方式见 §6。行为与代码冲突时以 OpenSpec 主 spec 为准。
 
-## 0. 仓库边界
+## 1. 技术栈与架构
 
-- 本仓库是**后端**。前端在 `shortplayweb` 仓库；不跨端编码、不静默删除对方任务。跨端需求写到对方 OpenSpec。
-- `openspec/` 是规划事实源；`openspec/changes/<name>/` 的 proposal/design/specs/tasks 是实施契约。
-- 更新状态类文件用 Edit 局部替换，禁止 Write 整文件重写；全仓 LF（`.gitattributes`/`.editorconfig` 锁定）。
+- **后端**：Python ≥3.11 / Django ≥5.2 / DRF；鉴权 `djangorestframework-simplejwt`；异步 `channels` + `daphne`；任务队列 `celery`（broker `redis`）；HTTP 客户端 `httpx`；加密 `cryptography`；媒体 `pillow` / `ffmpeg-python` / `edge-tts==7.3.1`；PDF `fpdf2`。
+- **包管理**：`uv`（依赖见 `pyproject.toml`，锁定 `uv.lock`；无 `requirements.txt`）。
+- **配置**：单一 `application/settings.py`（无 per-env 模块）；环境变量参考 `conf/env.example.py`；**禁止读取 `.env`**（hook 拦截）。
+- **数据**：本地 SQLite（`db.sqlite3`）；切换 PostgreSQL 用 `psycopg2-binary`。
+- **布局**：`apps/{ai_gateway,billing,core,creation,distribution,public_api}` + `application/`（settings/urls/asgi/celery）+ `openspec/` + `docs/` + `scripts/`。
+- **架构/分层**：以 `docs/engineering/repo-index.md` §3「App 职责」与依赖方向为准；机械清单 `repo-index.inventory.md`（由 `scripts/repo_index.py --write` 生成）。
 
-## 1. 核心规则
+## 2. 验证命令（Definition of Done）
 
-> 规则可增删，但需证据（见 §5）。条件检查清单在 skill 的 `references/`，本文件只留规则本身。
-
-### R1 先读契约，再写代码
-
-行为改动先读 change 的 `proposal.md`、`design.md`、`specs/**/spec.md`、`tasks.md`；没有 change 先立项，不用代码“顺便定义”契约。
-spec/design 定稿前须经 fresh-eyes 独立审查（作者自审不计），用 fail-closed 覆盖矩阵核对契约字段/错误码/端点；`quality_gate.py` SPEC-005 检查。
-
-### R2 一个 change 一个 commit（或按任务组多个）
-
-message 含 change 名（例：`harness P1-1: 工具策略审批（2026-11-29-backend-harness-policy-approvals）`）；归档前不 squash；不混主题；单 commit >20 文件或 >1000 行先拆分。
-
-### R3 归档门禁（Definition of Done）
+> 环境前提（会话开头跑 `python scripts/harness_bootstrap.py` 确认）：用 `.venv` 的 Python（工具 shell 未激活 venv 时裸 `python` 会 `ImportError`）；本机 `conf/env.py` 为 local 模式时，跑测试/门禁须带 `DEPLOYMENT_MODE=shared`。
 
 ```bash
-python scripts/quality_gate.py --change <change-name> --runtime  # 含 check / makemigrations / openspec validate
-python manage.py test apps                                       # 全量单进程；至少一次 exit 0
-```
+# 归档前门禁（必跑）
+python scripts/quality_gate.py --change <change-name> --runtime   # 含 check / makemigrations / openspec validate
+python manage.py test apps                                        # 全量单进程；至少一次 exit 0
 
-未跑全量：在 tasks/回复写明“未跑原因 + 已跑分批 + 风险”，不得称“全绿”。
-
-### R4 权限校验顺序固定
-
-**认证 → 对象权限 → 序列化器 → 业务状态（运行中/冻结/额度）**。写端点必须有 owner / viewer / removed / other-user / anonymous 负向用例，至少覆盖 403/404；对象级拒绝 403，不可见 404，不降级成 400/500。新端点优先 `PlayScopedViewSet` / `require_play_write()`。
-清单：`references/permission-matrix.md`。
-
-### R5 新增状态必须穷尽接线
-
-新枚举成员必须归入终止/等待/活跃分类（`_TERMINAL`、`is_terminal`、`active_task`、`waiting_task`），接入 `_finish` / `resume_run` / 过期清扫 / views / 前端契约，并补枚举矩阵测试；等待态不得当成成功或可重派。只加枚举不接生命周期 = 未完成。
-清单：`references/status-lifecycle.md`。
-
-### R6 开关与字段必须端到端接线
-
-新增 `ENABLE_*` 或序列化字段：settings 定义 + 消费方 + API 读写 + 文档；开/关两条激活测试 + API 到运行时的契约测试；flag 名与 settings 逐字一致，禁止 `SMART_CACHE_ENABLED` vs `ENABLE_SMART_CACHE` 漂移。
-清单：`references/wiring-checklist.md`。
-
-### R7 测试走生产写入路径
-
-禁止手工构造“当前代码形状”的 fixture；断言以 spec Scenario 为准；测试可独立运行，模块级可变状态要清理或注入；新子系统/Phase 先做纵向切片 smoke（API → 权限 → 状态 → 任务 → 计费 → 事件 → 前端契约）。
-结构性迁移清单：`references/structural-migration.md`。
-
-### R8 Flaky 即缺陷
-
-复跑定位、修根因、补回归；不允许“重跑就过”或 skip。并发/原子写/租约/ID 排序优先怀疑共享临时名、非原子 check-then-act、字符串排序。
-
-### R9 修一个，扫描一类
-
-修复后回答“同类的下一个在哪里”（同类端点/字段/状态），扫描结果写进 tasks，至少补一条类级回归。
-配方：`references/scan-recipes.md`。
-
-### R10 未真实验证不得声称已验证
-
-Redis / Celery / Edge TTS / 真实模型 / worker kill / Windows 本地模式等，只经 fakeredis/mock 验证的必须登记 `docs/harness/verification-ledger.md`（owner/环境/截止）；回复只用“已验证 / 未验证 / 模拟验证”三态。
-
-## 2. 常用命令
-
-```bash
-# 门禁与测试（R3）
-python scripts/quality_gate.py --change <change-name> [--runtime]
-python manage.py test apps.creation.tests.test_xxx
-python manage.py test apps
-
-# OpenSpec
-openspec list
-openspec validate --all --strict
-openspec archive <change-name> -y
-
-# Django
+# 常规
 python manage.py check
 python manage.py makemigrations --check --dry-run
+python manage.py test apps.creation.tests.test_xxx                # 单套件
+openspec validate --all --strict
+openspec list && openspec archive <change-name> -y
+
+# Harness 自检
+python scripts/harness_bootstrap.py --check    # 会话启动：分支 / active changes / 待验证项 / 快速检查
+python scripts/harness_audit.py                # 指令与文档卫生：行数预算 / 链接 / 索引一致性（Stop hook 也会跑）
 ```
 
-## 3. 代码地图（高频接缝）
+未跑全量：在 tasks/回复写明「未跑原因 + 已跑分批 + 风险」，不得称「全绿」。
+
+## 3. 仓库边界与事实源
+
+- 本仓库是**后端**；前端在 `shortplayweb` 仓库。不跨端编码、不静默删除对方任务；跨端需求写到对方 OpenSpec。
+- `openspec/` 是规划事实源：`openspec/changes/<name>/` 的 `proposal/design/specs/tasks` 是实施契约；主 spec 在 `openspec/specs/<domain>/<capability>/spec.md`。
+- 文档地图与按需读取协议：`docs/README.md`（先查这个，不整读大文件）。
+- 更新状态类文件用 **Edit 局部替换**，禁止 Write 整文件重写；全仓 LF（`.gitattributes`/`.editorconfig` 锁定）。
+
+## 4. 硬约束（always-do；详细流程见 skill）
+
+- **R0 模糊需求先质询后立项**：需求含糊（对象/边界/错误形态/非目标未定）先用 `grilling` skill 问清，不默认用户的问题定义就是正确的——先分析底层需求；猜出来的契约是返工第一来源。质询结论回填 proposal 的 Why/What。
+- **R1 先契约后代码**：行为改动先读 change 四件套；spec/design 定稿前须 fresh-eyes 独立审查（作者自审不计），`quality_gate.py` SPEC-005 检查。
+- **R2 一 change 一 commit（或按任务组多个）**：message 含 change 名；归档前不 squash；单 commit >20 文件或 >1000 行先拆分。
+- **R3 归档门禁**：见 §2，未过不得归档。
+- **R8 Flaky 即缺陷**：复跑定位、修根因、补回归；不允许「重跑就过」或 skip。
+- **R8.5 上下文焦虑防护**：上下文接近上限时禁止"匆忙收尾"——不得跳过验证、不得降级成简单方案、不得把"看起来没问题"当完成。正确动作：把当前状态（已完成/未完成/下一步/验证状态）写到 tasks.md 或 memory，明说"未完成，因上下文"，交给下个会话继续；完成定义只认 R3 门禁，不认自我感觉。
+- **R10 三态话术**：回复只用「已验证 / 未验证 / 模拟验证」；仅经 fakeredis/mock 的路径（Redis、Celery、Edge TTS、真实模型、worker kill、Windows 本地模式）登记 `docs/harness/verification-ledger.md`（owner/环境/截止）。
+- **权限 / 状态 / 字段开关 / 测试路径 / 同类扫描**：执行清单不在此，归档前由 skill 按条件加载 `references/permission-matrix.md`、`status-lifecycle.md`、`wiring-checklist.md`、`structural-migration.md`、`scan-recipes.md`（见 §7）。
+
+## 5. 代码地图（高频接缝）
 
 | 关注点 | 入口 |
 |---|---|
@@ -92,24 +63,24 @@ python manage.py makemigrations --check --dry-run
 | 派发/计费闸 | `apps/creation/pipeline/dispatcher.py`、`apps/billing/services/gate.py` |
 | 权限 | `apps/creation/permissions.py`、`apps/creation/views/base.py` |
 | 状态枚举 | 完整清单见 `docs/engineering/repo-index.md` §6（分散在多个模型模块） |
-| 规格 | `openspec/specs/<domain>/<capability>/spec.md` |
 
 > 完整索引：`docs/engineering/repo-index.md`；机械清单：`python scripts/repo_index.py --write`。
 > 找代码先查索引，不靠 glob 猜路径；结构性改动后刷新清单。
 
-## 4. 相关文档
+## 6. 规则分层与维护（防止只增不减）
 
-> 文档地图与按需读取协议：`docs/README.md`（先查这个，不要整读大文件）。
+- **CLAUDE.md（本文件）**：每次会话加载；目标 ≤150 行（`harness_audit.py` 检查）。
+- **`.claude/skills/backend-change-quality-gate/`**：归档门禁流程；SKILL.md ≤120 行，references 各 ≤80 行，按需加载。
+- **`.claude/rules/*.md`**：子系统专属约束，按 `paths:` 命中加载（现有 `ai-gateway.md`、`billing.md`）。
+- 新规则需证据（同类问题 ≥2 个 change 或一次真实事故）；与 skill / `openspec/config.yaml` 重复的内容删本处、留链接；规则冲突以 `docs/harness/decision-log.md` 最新决策为准；规则变更记入 decision-log（D-xxx）。
+
+## 7. 相关文档
 
 - `docs/README.md` — 任务 → 文档 → 章节；大文件读取协议
-- `docs/engineering/repo-index.md` — 仓库语义索引（机械清单由 `scripts/repo_index.py --write` 生成）
+- `docs/engineering/repo-index.md` — 仓库语义索引
+- `docs/engineering/implementation-pitfalls.md` — 实施坑速查（写代码/测试前查；发现新坑回写）
 - `.claude/skills/backend-change-quality-gate/SKILL.md` — 归档前逐项 gate
+- `docs/engineering/spec-review-process.md` — fresh-eyes 流程、fail-closed 覆盖矩阵；审查用 `.claude/agents/spec-reviewer.md`
+- `.claude/settings.json` — hooks：阻止读 `.env`、Stop 时跑 `harness_audit.py`
 - `docs/harness/decision-log.md` — 架构决策（规则冲突裁决）
 - `docs/API.md` — 端点契约（顶部有阅读索引）
-
-## 5. 维护约定（防止只增不减）
-
-- 本文件目标 ≤150 行，只保留每次会话都需要的事实；多步流程、条件清单、局部规则放 skill `references/` 或 `docs/`。
-- 新规则需证据：同类问题在 ≥2 个 change 出现，或一次真实事故；一次性观察留在 tasks/复盘，不上升为规则。
-- 与 skill / `openspec/config.yaml` 重复的内容删本处、留链接；规则冲突以 `docs/harness/decision-log.md` 最新决策为准。
-- 定期审计：`/doctor prompt-audit`；删除过时、失效、与代码不符的条目；规则变更记入 decision-log（D-xxx）。

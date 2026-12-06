@@ -41,6 +41,10 @@ DOC_INDEX_PATHS = [
     "docs/API.md",
     "docs/DEPLOY.md",
     "docs/engineering/rework-retrospective-2026-11.md",
+    "docs/engineering/harness-engineering-review-2026-12.md",
+    "docs/engineering/spec-review-process.md",
+    "docs/engineering/harness-metrics.md",
+    "docs/engineering/assistant-tool-eval.md",
     "docs/harness/README.md",
     "docs/harness/decision-log.md",
     "docs/harness/experience-cards.md",
@@ -110,7 +114,7 @@ def git_head() -> str:
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(ROOT), capture_output=True, text=True, timeout=10,
+            cwd=str(ROOT), capture_output=True, text=True, timeout=10, check=False,
         )
         return proc.stdout.strip() or "unknown"
     except (OSError, subprocess.SubprocessError):

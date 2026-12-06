@@ -27,6 +27,9 @@
 | D-018 | 宿主 outcome 终止，暂停工具独占批次 |
 | D-019 | 保留 TTS 为创作必需，视频原生音频暂作后续可选能力 |
 | D-020 | TTS 改为可选能力（取代 D-019 的“必需”结论） |
+| D-021 | 将 fresh-eyes spec 审查流程固化为仓库文档与门禁 |
+| D-022 | 模糊需求先质询（grilling）后立项，不默认用户的问题定义正确 |
+| D-023 | 上下文焦虑防护（R8.5）+ 补齐 lint 验证层（ruff 进门禁） |
 
 ## 2026-11-29 建立经验库与首轮决策
 
@@ -170,6 +173,27 @@
 - **影响**：`2026-12-01-creator-mvp-flow` 的 `creation/creator-flow`、`production/script-draft` spec，design D16；`apps/creation/pipeline/dispatcher.py`（开关定义 + legacy 派发）、`creator_flow.py`、`batch_generate.py`、`redo.py`、`assistant/proposals.py`、`tasks.py`（`generate_tts` 安全网 + `_compose` 不消费历史 AUDIO）、`distribution/subtitles.py`，以及 assistant 成本/任务预估；`docs/API.md`、`docs/DEPLOY.md`；D-019 的“必需”结论不再适用。
 - **后续**：真实 TTS/原生音频调用仍未验证；如果接入原生音频供应商，另立 change（R-016“完全移除 TTS”仍暂缓）。
 
+### D-021 将 fresh-eyes spec 审查流程固化为仓库文档与门禁
+
+- **决策**：新建 `docs/engineering/spec-review-process.md`，把作者自检、fresh-eyes 审查、fail-closed 覆盖矩阵、blocking 输出格式、已实施 change 的追溯分级固化为仓库事实源；`quality_gate.py` 的 SPEC-005 提示改为指向该文档；继续用 `.claude/agents/spec-reviewer.md` 作为只读审查代理。
+- **理由**：spec 审查流程此前主要存在于 memory 与 change 注记中，换会话/换人后不可复用；只靠”多审几次”会把一次性观察误当经验。文档 + 固定矩阵 + 门禁提示能让审查可重复、可追溯。
+- **影响**：`docs/engineering/spec-review-process.md`；`scripts/quality_gate.py`（SPEC-005 文案）；`.claude/agents/spec-reviewer.md`；`CLAUDE.md` R1 的引用路径不变。
+- **后续**：在下一个 change 首次实跑并在 `design.md` 记录审查证据；若矩阵维度不足，先更新文档再改 skill。
+
+### D-022 模糊需求先质询后立项（R0）
+
+- **决策**：需求含糊（对象/边界/错误形态/非目标未定）时，先用 `grilling` skill 质询问清，再进 OpenSpec 立项；不默认用户的问题定义就是正确的——agent 须先分析用户真正想解决的底层需求。质询结论回填 proposal 的 Why/What 后才动契约。
+- **理由**：返工链路的最大入口段此前无覆盖：R1/SPEC-005 管契约之后的审查，管不到”契约本身是猜的”。”加个搜索功能”这类需求里对象/分页/高亮未定，agent 直接写 spec 就是把猜测固化成契约；猜错后返工成本数倍于先问清。用户明确要求：不要默认其问题定义正确，要分析底层需求。
+- **影响**：`CLAUDE.md` §4 新增 R0（排在 R1 前）；后续含糊需求的立项流程。
+- **后续**：下一个含糊需求实跑 grilling 验证流程；若质询粒度不合适（过细烦人/过粗没问到点），先调 R0 文案再动流程。
+
+### D-023 上下文焦虑防护（R8.5）与 lint 验证层补齐
+
+- **决策**：①新增 R8.5：上下文接近上限时禁止"匆忙收尾"——不得跳过验证、不得降级成简单方案、不得把"看起来没问题"当完成；正确动作是把状态写到 tasks.md 交接，明说"未完成，因上下文"。②补齐缺失的 lint 验证层：ruff 进 dev 依赖与 `quality_gate.py`，作为 `--runtime` 的一部分。
+- **理由**：Anthropic 观察"上下文焦虑"——agent 感觉上下文快满会匆忙结束、跳过验证、选简单方案；本仓库 R1-R10 全是"怎么验证"，没有一条管"上下文不够时怎么办"。lint 层此前从未存在（memory 曾记"ruff 不可用未跑"，quality_gate 不查），agent 每次都静默跳过这层验证——"验证手段没告诉 agent"的实例。
+- **影响**：`CLAUDE.md`（R8.5）、skill Guardrails、`pyproject.toml`（ruff dev 依赖）、`scripts/quality_gate.py`（lint 检查）。
+- **后续**：ruff 首跑存量代码会暴露大量历史告警——按 warning 处理（不阻塞归档），只要求**新增/修改文件**零新增告警（ratchet 语义，与 CROSS_APP_RULES 一致）。
+
 ---
 
 ## 拒绝/暂缓清单
@@ -222,3 +246,5 @@
 - **v0.4（2026-12-01）**：P1-3 阻塞项定向调研；新增 HX-019 ~ HX-026、D-011 ~ D-018、R-009 ~ R-015；P1-3 三件套更新为 0/83。
 - **v0.5（2026-12-02）**：视频 API 原生音频调研；新增 D-019（保留 TTS，原生音频暂作后续可选能力）与 R-016；调研来源为国内平台官方文档，真实调用未验证。
 - **v0.6（2026-12-02）**：用户拍板 TTS 可选；新增 D-020（`tts_enabled` 开关、缺省开、缺声线/模型不阻塞、静音合成），取代 D-019 的“必需”结论。
+- **v0.7（2026-12-05）**：新增 D-021（fresh-eyes spec 审查流程固化到 `docs/engineering/spec-review-process.md` 与 SPEC-005 提示）。
+- **v0.8（2026-12-06）**：新增 D-022（模糊需求先质询后立项，CLAUDE.md 新增 R0；同日归档 harness P0-1/P1-1/P1-2/change-set 四变更并同步主计划）。

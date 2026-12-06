@@ -29,3 +29,4 @@
 - 新端点优先 `PlayScopedViewSet` 或统一 `require_play_write()`；不要在 `@action` 内手写一套。
 - 对象级权限拒绝返回 403；对象不存在/不可见返回 404；不得降级成 400 或 500。
 - `quality_gate.py` 的 PERM-* 是静态提示，不能替代本矩阵的运行时用例。
+- PERM-* 警告的"需人工确认"由 **fresh-eyes 审查者**（spec-reviewer / `/code-review`）确认，作者自审不计——与SPEC-005同一原则：干活的人不检查自己的活。

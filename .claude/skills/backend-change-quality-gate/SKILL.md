@@ -64,6 +64,7 @@ python manage.py test apps
 
 - 影响前端消费时：后端先跑“真实 HTTP + 真实 DB + 真实权限”的契约 smoke；检查序列化字段、错误码、分页信封、403/404 语义。
 - 只经 fakeredis/mock/模拟验证的路径（Redis、Celery、Edge TTS、真实模型、worker kill、Windows 本地模式）登记台账：项 / 环境 / owner / 截止日期 / 状态；回复用“已验证 / 未验证 / 模拟验证”三态。
+- 实施中踩到的"代码里看不出来"的坑（fixture 形状、模块级状态、渲染器信封、并发时序等）回写 `docs/engineering/implementation-pitfalls.md`——隐性约定不落盘，下个会话无从遵守。
 
 ### 6. 提交与归档
 
@@ -92,6 +93,7 @@ python manage.py test apps
 - 新子系统/新 Phase 不得用“每层单测都绿”替代一条纵向切片 smoke（API → 权限 → 状态 → 任务 → 计费 → 事件 → 前端契约）。
 - 结构性迁移不得用“分批跑过”替代收集数核对；缺 `__init__.py` 的静默漏测按缺陷处理。
 - 不得忽略 flaky；不得把未验证写成已验证。
+- 上下文接近上限时不得匆忙收尾：跳过验证、降级方案、"看起来没问题"都按未完成处理；把状态写到 tasks.md 交接（CLAUDE.md R8.5）。
 - 发现 spec 与实现冲突时，先更新 proposal/spec，再改代码。
 
 ## 维护（防止再次膨胀）
