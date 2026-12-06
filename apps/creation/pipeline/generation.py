@@ -71,12 +71,23 @@ def normalize_spec(*, target_type, direct_content=None, model=None, template=Non
 
 
 def _normalize_model(model) -> dict:
-    """模型稳定标识：{id, name}；None/缺名 → 空串（规格仍可比较）。"""
+    """模型稳定标识：{id, name}；有参数契约时附 parameter_schema 摘要。
+
+    ``parameter_schema`` 为空时不写键——无契约模型的历史指纹保持不变。
+    """
     if model is None:
         return {"id": "", "name": ""}
     pk = getattr(model, "pk", None)
     name = getattr(model, "model_name", "") or str(model)
-    return {"id": str(pk if pk is not None else ""), "name": str(name)}
+    normalized = {"id": str(pk if pk is not None else ""), "name": str(name)}
+    try:
+        from apps.ai_gateway.parameters import contract_digest
+        digest = contract_digest(model)
+    except Exception:  # noqa: BLE001 — 规格构建不得因契约读取失败中断
+        digest = ""
+    if digest:
+        normalized["parameter_schema"] = digest
+    return normalized
 
 
 def fingerprint_of(spec) -> str:

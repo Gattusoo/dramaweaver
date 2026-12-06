@@ -8,11 +8,13 @@
 """
 import logging
 import math
+from urllib.parse import urlsplit
 
 from .adapters import get_api_key
 from .http import safe_request
 from .protocols import (
     MODEL_TYPES,
+    PROTOCOL_ALIASES,
     PROTOCOLS,
     join_api_url,
     protocol_for_suggestion,
@@ -31,55 +33,98 @@ _LIVE_PAGE_SIZE = 100
 _LIVE_MAX_PAGES = 4
 
 
-# adapter_type -> [{model_name, display_name, model_type, capabilities?, cost_config?}]
-# 仅 IMAGE / TTS / VIDEO 需要；LLM 走 live 拉取。
+# 协议 -> [{model_name, display_name, model_type, capabilities?, cost_config?}]
+# 仅 IMAGE / TTS / VIDEO 需要静态目录；LLM 走 live 拉取。
+# 仅为官方文档可核实的模型声明参数契约；其余模型保持无契约（不按名称猜）。
+_OPENAI_TTS_VOICES = [
+    "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx",
+    "sage", "shimmer", "verse",
+]
+_OPENAI_TTS_PARAMETERS = {
+    "schema_version": 1,
+    "source": "static",
+    "strict": True,
+    "fields": {
+        "voice_id": {"type": "enum", "values": _OPENAI_TTS_VOICES, "default": "alloy"},
+        "response_format": {
+            "type": "enum",
+            "values": ["mp3", "opus", "aac", "flac", "wav", "pcm"],
+            "default": "mp3",
+        },
+        "speed": {"type": "number", "min": 0.25, "max": 4.0},
+    },
+}
+_DALLE_PARAMETERS = {
+    "schema_version": 1,
+    "source": "static",
+    "strict": True,
+    "fields": {
+        "size": {
+            "type": "enum",
+            "values": ["1024x1024", "1024x1792", "1792x1024"],
+            "default": "1024x1024",
+        },
+        "quality": {"type": "enum", "values": ["standard", "hd"], "default": "standard"},
+        "style": {"type": "enum", "values": ["vivid", "natural"], "default": "vivid"},
+    },
+}
+_GPT_IMAGE_PARAMETERS = {
+    "schema_version": 1,
+    "source": "static",
+    "strict": True,
+    "fields": {
+        "size": {
+            "type": "enum",
+            "values": ["1024x1024", "1536x1024", "1024x1536", "auto"],
+            "default": "1024x1024",
+        },
+        "quality": {"type": "enum", "values": ["low", "medium", "high", "auto"],
+                    "default": "auto"},
+        "n": {"type": "integer", "min": 1, "max": 10, "default": 1},
+    },
+}
+
 KNOWN_MODELS = {
     # ── IMAGE ──
-    "dall_e": [
+    "openai_images": [
         {"model_name": "dall-e-3", "display_name": "DALL·E 3", "model_type": "IMAGE",
+         "capabilities": {"parameters": _DALLE_PARAMETERS},
          "cost_config": {"cost_per_image": 0.04}},
         {"model_name": "gpt-image-1", "display_name": "GPT Image 1", "model_type": "IMAGE",
+         "capabilities": {"parameters": _GPT_IMAGE_PARAMETERS},
          "cost_config": {"cost_per_image": 0.02}},
     ],
-    "seedream": [
-        {"model_name": "doubao-seedream-3-0-t2i", "display_name": "即梦 Seedream 3.0（文生图）",
-         "model_type": "IMAGE"},
-    ],
-    "jimeng": [
-        {"model_name": "doubao-seedream-3-0-t2i", "display_name": "即梦 Seedream 3.0（文生图）",
-         "model_type": "IMAGE"},
-    ],
-    "custom_openai_image": [],
-    "flux": [
+    "comfyui_workflow": [],
+    "bfl_async": [
         {"model_name": "flux-pro-1.1", "display_name": "Flux Pro 1.1", "model_type": "IMAGE"},
         {"model_name": "flux-dev", "display_name": "Flux Dev", "model_type": "IMAGE"},
         {"model_name": "flux-schnell", "display_name": "Flux Schnell", "model_type": "IMAGE"},
     ],
     # ── TTS ──
-    "openai_tts": [
-        {"model_name": "tts-1", "display_name": "TTS-1", "model_type": "TTS"},
-        {"model_name": "tts-1-hd", "display_name": "TTS-1 HD", "model_type": "TTS"},
-        {"model_name": "gpt-4o-mini-tts", "display_name": "GPT-4o mini TTS", "model_type": "TTS"},
+    "openai_audio_speech": [
+        {"model_name": "tts-1", "display_name": "TTS-1", "model_type": "TTS",
+         "capabilities": {"parameters": _OPENAI_TTS_PARAMETERS}},
+        {"model_name": "tts-1-hd", "display_name": "TTS-1 HD", "model_type": "TTS",
+         "capabilities": {"parameters": _OPENAI_TTS_PARAMETERS}},
+        {"model_name": "gpt-4o-mini-tts", "display_name": "GPT-4o mini TTS",
+         "model_type": "TTS", "capabilities": {"parameters": _OPENAI_TTS_PARAMETERS}},
     ],
-    "volcengine_doubao": [
-        {"model_name": "tts-1", "display_name": "火山豆包 TTS", "model_type": "TTS"},
-    ],
-    "minimax_tts": [
+    "azure_speech": [],
+    "cosyvoice_http": [],
+    "edge_speech": [],
+    "minimax_t2a": [
         {"model_name": "speech-01-hd", "display_name": "海螺 speech-01-hd", "model_type": "TTS"},
         {"model_name": "speech-01-turbo", "display_name": "海螺 speech-01-turbo", "model_type": "TTS"},
         {"model_name": "speech-02-hd", "display_name": "海螺 speech-02-hd", "model_type": "TTS"},
     ],
-    "cosyvoice": [],
-    "azure_tts": [],
-    "edge_tts": [],
-    "custom_openai_tts": [],
     # ── VIDEO ──
-    "kling": [
+    "openai_videos": [],
+    "kling_async": [
         {"model_name": "kling-v1", "display_name": "可灵 V1", "model_type": "VIDEO"},
         {"model_name": "kling-v1-master", "display_name": "可灵 V1 Master", "model_type": "VIDEO"},
         {"model_name": "kling-v2", "display_name": "可灵 V2", "model_type": "VIDEO"},
     ],
-    "hailuo": [
+    "hailuo_async": [
         {"model_name": "T2V-01", "display_name": "海螺 T2V-01", "model_type": "VIDEO"},
         {"model_name": "I2V-01-live", "display_name": "海螺 I2V-01-live", "model_type": "VIDEO"},
         {"model_name": "I2V-01", "display_name": "海螺 I2V-01", "model_type": "VIDEO"},
@@ -117,7 +162,8 @@ def _finite_number(value):
 def _extract_capabilities(item):
     """把上游显式元数据映射为 capabilities；缺失/类型异常不推断、不写键。
 
-    约定键（metadata 变更）：context_window / supports_vision / is_free。
+    约定键（metadata 变更）：context_window / supports_vision / is_free；
+    P4 追加：supports_tools / parameters（supported_parameters 等显式参数元数据）。
     """
     caps = {}
     if not isinstance(item, dict):
@@ -147,6 +193,15 @@ def _extract_capabilities(item):
                 if "image" in inputs:
                     caps["supports_vision"] = True
 
+    supported_parameters = item.get("supported_parameters")
+    if isinstance(supported_parameters, list):
+        names = [p for p in supported_parameters if isinstance(p, str) and p.strip()]
+        if "tools" in names:
+            caps["supports_tools"] = True
+        parameters = _extract_parameter_contract(item, names)
+        if parameters:
+            caps["parameters"] = parameters
+
     pricing = item.get("pricing")
     if isinstance(pricing, dict) and "prompt" in pricing and "completion" in pricing:
         prompt = _finite_number(pricing.get("prompt"))
@@ -158,7 +213,53 @@ def _extract_capabilities(item):
     if item.get("is_free") is True:
         caps["is_free"] = True
 
+    # Gemini 等目录的显式 token 上限（不属于 supported_parameters 契约）
+    context_window = _positive_int(item.get("inputTokenLimit"))
+    max_output_tokens = _positive_int(item.get("outputTokenLimit"))
+    limits = {}
+    if context_window is not None:
+        limits["context_window"] = context_window
+    if max_output_tokens is not None:
+        limits["max_output_tokens"] = max_output_tokens
+    if limits:
+        caps["limits"] = limits
+
     return caps
+
+
+def _extract_parameter_contract(item, supported_names):
+    """OpenRouter/OpenAI 兼容目录显式参数元数据 → parameters 契约。
+
+    只表达"支持"（type=any）；不做类型猜测。无显式元数据返回 None。
+    """
+    if not supported_names:
+        return None
+    fields = {name: {"type": "any"} for name in supported_names}
+    limits = {}
+    context = _positive_int(item.get("context_length")) \
+        or _positive_int(item.get("context_window"))
+    if context is not None:
+        limits["context_window"] = context
+    top_provider = item.get("top_provider")
+    if isinstance(top_provider, dict):
+        max_completion = _positive_int(top_provider.get("max_completion_tokens"))
+        if max_completion is not None:
+            limits["max_output_tokens"] = max_completion
+    parameters = {
+        "schema_version": 1,
+        "source": "upstream",
+        "strict": True,
+        "fields": fields,
+    }
+    if limits:
+        parameters["limits"] = limits
+    architecture = item.get("architecture")
+    if isinstance(architecture, dict):
+        for key in ("input_modalities", "output_modalities"):
+            value = architecture.get(key)
+            if isinstance(value, list) and all(isinstance(v, str) for v in value):
+                parameters[key] = value
+    return parameters
 
 
 def _modality_tokens(value):
@@ -373,7 +474,7 @@ def _live_gemini_models(provider):
             name = item.get("name")
             if not isinstance(name, str) or not name:
                 continue
-            mid = name[len("models/"):] if name.startswith("models/") else name
+            mid = name.removeprefix("models/")
             if not mid or mid in seen:
                 continue
             methods = item.get("supportedGenerationMethods")
@@ -415,14 +516,139 @@ def _live_gemini_models(provider):
     return out, truncated
 
 
-def _static_models(provider, adapter_type):
-    """静态目录：按协议/适配器给出类型与建议协议。
+def _tts_parameters_from_item(item):
+    """OpenRouter TTS 模型条目 → parameters 契约（voice → voice_id）。
 
-    静态清单是人工核实的显式目录；合同枚举没有 static 来源，
-    因此按「显式元数据」语义使用 upstream_metadata/high。
+    上游形状容忍：output_modalities[].supported_parameters 可能是对象或数组。
+    无任何显式参数返回 None（不猜）。
     """
+    output_modalities = item.get("output_modalities")
+    if not isinstance(output_modalities, list):
+        architecture = item.get("architecture")
+        if isinstance(architecture, dict):
+            output_modalities = architecture.get("output_modalities")
+    if not isinstance(output_modalities, list):
+        output_modalities = []
+    fields = {}
+    modalities = []
+    for entry in output_modalities:
+        if isinstance(entry, str):
+            modalities.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        modality = entry.get("modality") or entry.get("name")
+        if isinstance(modality, str):
+            modalities.append(modality)
+        supported = entry.get("supported_parameters")
+        if isinstance(supported, dict):
+            pairs = list(supported.items())
+        elif isinstance(supported, list):
+            pairs = []
+            for parameter in supported:
+                if isinstance(parameter, str):
+                    pairs.append((parameter, {"type": "any"}))
+                elif isinstance(parameter, dict):
+                    name = (parameter.get("name") or parameter.get("parameter")
+                            or parameter.get("id"))
+                    if name:
+                        pairs.append((name, parameter))
+        else:
+            continue
+        for raw_name, descriptor in pairs:
+            if not isinstance(raw_name, str) or not raw_name:
+                continue
+            descriptor = descriptor if isinstance(descriptor, dict) else {}
+            name = "voice_id" if raw_name in ("voice", "voice_id") else raw_name
+            if name in fields:
+                continue
+            values = descriptor.get("values")
+            if values is None:
+                values = descriptor.get("enum")
+            field = {}
+            if isinstance(values, list):
+                field["type"] = "enum"
+                field["values"] = values
+            elif descriptor.get("min") is not None or descriptor.get("max") is not None:
+                field["type"] = "number"
+            else:
+                field["type"] = "any"
+            for key in ("min", "max", "default", "required"):
+                if descriptor.get(key) is not None:
+                    field[key] = descriptor[key]
+            fields[name] = field
+    if not fields:
+        return None
+    parameters = {
+        "schema_version": 1,
+        "source": "upstream",
+        "strict": True,
+        "fields": fields,
+    }
+    if modalities:
+        parameters["output_modalities"] = modalities
+    input_modalities = item.get("input_modalities")
+    if isinstance(input_modalities, list) and all(
+            isinstance(m, str) for m in input_modalities):
+        parameters["input_modalities"] = input_modalities
+    return parameters
+
+
+def _live_openrouter_tts_models(provider):
+    """OpenRouter TTS 目录（/audio/speech/models）；不适用/失败返回 None。"""
+    protocol = resolve_provider_protocol(provider)
+    if protocol != "openai_audio_speech":
+        return None
+    base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
+    try:
+        host = (urlsplit(base_url).hostname or "").lower()
+    except ValueError:
+        return None
+    if host not in ("openrouter.ai", "www.openrouter.ai"):
+        return None
+    api_key = get_api_key(provider)
+    url = join_api_url(base_url, "openai_audio_speech", "/audio/speech/models")
+    resp = safe_request(provider, "GET", url,
+                        headers={"Authorization": f"Bearer {api_key}"}, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    items = payload.get("data")
+    if not isinstance(items, list):
+        items = payload.get("models")
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = item.get("id") or item.get("model_name") or item.get("name")
+        if not isinstance(mid, str) or not mid:
+            continue
+        parameters = _tts_parameters_from_item(item)
+        row = {
+            "model_name": mid,
+            "display_name": item.get("name") or item.get("display_name") or mid,
+            "model_type": "TTS",
+            "capabilities": {"parameters": parameters} if parameters else {},
+            "suggested_model_type": "TTS",
+            "suggested_protocol": "openai_audio_speech",
+            "model_type_source": "upstream_metadata",
+            "confidence": "high",
+        }
+        out.append(row)
+    return out
+
+
+def _static_models(provider, adapter_type, protocol=None):
+    """静态目录：按协议（旧 adapter_type 先归一）给出类型与建议协议。
+
+    静态清单是人工核实的显式目录；source 使用 static（参数契约）/
+    upstream_metadata（类型建议）语义。
+    """
+    resolved = protocol or resolve_provider_protocol(provider) \
+        or PROTOCOL_ALIASES.get((adapter_type or "").strip().lower())
     models = []
-    for raw in KNOWN_MODELS.get(adapter_type, []):
+    for raw in KNOWN_MODELS.get(resolved, []):
         row = dict(raw)
         model_type = row.get("model_type")
         row["suggested_model_type"] = model_type
@@ -431,6 +657,12 @@ def _static_models(provider, adapter_type):
         )
         row["model_type_source"] = "upstream_metadata"
         row["confidence"] = "high"
+        capabilities = row.get("capabilities")
+        if isinstance(capabilities, dict) and isinstance(capabilities.get("parameters"), dict):
+            # 静态目录的参数契约来源固定为 static。
+            capabilities = {**capabilities,
+                            "parameters": {**capabilities["parameters"], "source": "static"}}
+            row["capabilities"] = capabilities
         models.append(row)
     return models
 
@@ -473,8 +705,24 @@ def fetch_provider_models(provider):
             truncated = False
             source = "static"
 
+    # TTS：仅 OpenRouter 主机且显式 openai_audio_speech 时尝试实时目录；
+    # 404/解析失败/非 OpenRouter 一律回退静态，不影响整体发现。
+    if source == "static" and (
+            provider_type == "TTS" or resolved_protocol == "openai_audio_speech"):
+        try:
+            tts_models = _live_openrouter_tts_models(provider)
+            if tts_models is not None:
+                models = tts_models
+                source = "live"
+                truncated = False
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TTS 实时拉取失败（回退静态），provider=%s: %s",
+                           getattr(provider, "pk", "?"), exc)
+            models = []
+            source = "static"
+
     if source == "static":
-        models = _static_models(provider, adapter_type)
+        models = _static_models(provider, adapter_type, resolved_protocol)
         truncated = False
 
     existing_models = _existing_models(provider)
