@@ -30,7 +30,7 @@ spec/design 定稿前须有 fresh-eyes 独立审查记录（作者自审不计�
 ### 2. 跑自动门禁
 
 ```bash
-python scripts/quality_gate.py --change <change> --runtime
+python scripts/quality_gate.py --change <change> --runtime --require-complete
 python manage.py test apps.core.system.tests.test_engineering_invariants
 ```
 

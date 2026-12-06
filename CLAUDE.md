@@ -22,7 +22,7 @@
 uv sync                                                             # 安装依赖（含 dev；uv.lock 锁定）
 
 # 归档前门禁（必跑）
-python scripts/quality_gate.py --change <change-name> --runtime   # 含 check / makemigrations / openspec validate
+python scripts/quality_gate.py --change <change-name> --runtime --require-complete   # 含 check / makemigrations / openspec validate；tasks 未全勾即 error（D-025）
 python manage.py test apps                                        # 全量单进程；至少一次 exit 0
 DEPLOYMENT_MODE=shared python manage.py test apps                # local 机器上的全量写法
 
@@ -49,11 +49,11 @@ python scripts/harness_audit.py                # 指令与文档卫生：行数�
 
 ## 4. 硬约束（always-do；详细流程见 skill）
 
-> 溯源：R0→D-022、R1→D-021、R8.5→D-023；R2/R3/R8/R10 与 R4-R7/R9 源自 2026-12-01 返工复盘（`docs/engineering/rework-retrospective-2026-11.md` RC-1~10）。过期与取代记录见 decision-log。
+> 溯源：R0→D-022、R1→D-021、R8.5→D-023、R2 WIP 语义→D-025；R2/R3/R8/R10 与 R4-R7/R9 源自 2026-12-01 返工复盘（`docs/engineering/rework-retrospective-2026-11.md` RC-1~10）。过期与取代记录见 decision-log。
 
 - **R0 模糊需求先质询后立项**：需求含糊（对象/边界/错误形态/非目标未定）先用 `grilling` skill 问清，不默认用户的问题定义就是正确的——先分析底层需求；猜出来的契约是返工第一来源。质询结论回填 proposal 的 Why/What。
 - **R1 先契约后代码**：行为改动先读 change 四件套；spec/design 定稿前须 fresh-eyes 独立审查（作者自审不计），`quality_gate.py` SPEC-005 检查。
-- **R2 一 change 一 commit（或按任务组多个）**：message 含 change 名；归档前不 squash；单 commit >20 文件或 >1000 行先拆分。
+- **R2 一 change 一 commit（或按任务组多个）+ WIP=1**：message 含 change 名；归档前不 squash；单 commit >20 文件或 >1000 行先拆分；同时**实施**的 change 只有一个（立项未启动不限，D-025）——上期未过 R3 不开新期实施；顺手重构/顺手修非本期问题先立 change 或记 tasks，不夹带（RC-9：多点铺开是返工根因）。
 - **R3 归档门禁**：见 §2，未过不得归档。
 - **R8 Flaky 即缺陷**：复跑定位、修根因、补回归；不允许「重跑就过」或 skip。
 - **R8.5 上下文焦虑防护**：上下文接近上限时禁止"匆忙收尾"——不得跳过验证、不得降级成简单方案、不得把"看起来没问题"当完成。正确动作：把当前状态（已完成/未完成/下一步/验证状态）写到 tasks.md 或 memory，明说"未完成，因上下文"，交给下个会话继续；已知问题必须落任务挂点（所在 change 的 tasks 或 memory），不得只留在对话里；完成定义只认 R3 门禁，不认自我感觉。

@@ -136,7 +136,7 @@ Harness engineering 指围绕 agent 的环境与反馈回路，而不只是提�
 | 8 | 独立审查（fresh-eyes/subagent） | R1 要求 fresh-eyes，SPEC-005 检查证据；但没有标准 subagent 定义 | ◐ | P0：新增只读 `spec-reviewer`/`code-reviewer` agent，固定评审提示词与输出格式 |
 | 9 | 结构化 feature list / 完成清单 | OpenSpec `tasks.md` + spec Scenario 已是 feature list；`quality_gate` 检查完成度 | ✅ | 不引入第二份 JSON feature list（避免双事实源） |
 | 10 | `init.sh` + 进度日志 + 会话启动冒烟 | 无 bootstrap 脚本；会话启动靠读 CLAUDE.md/索引 | ❌ | P0：新增 `scripts/harness_bootstrap.py`：打印分支/工作区/active changes/待验证项，跑快速检查 |
-| 11 | 每 session 只做一个 feature + 结束提交 | OpenSpec tasks 粒度足够；R2 要求一 change 一 commit | ✅ | 保持；长任务可用 worktree 隔离 |
+| 11 | 每 session 只做一个 feature + 结束提交 | OpenSpec tasks 粒度与 R2 提交纪律已有，但 R2 只管提交粒度、不管「同时实施几个 change」；RC-9 横向铺开与波 2 跨模块修复正是 WIP>1 事故 | ◐→✅ | 2026-12-06 已补：R2 扩写 WIP=1（同时实施只一个，D-025）；归档命令接 `--require-complete`（tasks 未全勾即 error） |
 | 12 | 可观测性（logs/metrics/traces/质量分） | 产品有 `run_journal`/`trace`/成本；开发期只有 `quality_gate` 输出，无趋势记录 | ◐ | P1：增加 `docs/engineering/harness-metrics.md` 或脚本记录 gate error/warning、测试时长、返工次数 |
 | 13 | 持续清理/漂移检测 agent | 有维护约定与 `/doctor prompt-audit`，无定期任务 | ◐ | P2：用 `/loop` 或定时 agent 每周跑文档/索引/验证台账审计 |
 | 14 | 工具设计（产品 assistant） | `assistant/tools.py`、`tool_manifest.py`、`policy.py`、`assistant/evaluation.py` 已有 | ◐ | P1：按“命名/描述/token/错误信息”审计一轮工具，补真实任务 eval |
