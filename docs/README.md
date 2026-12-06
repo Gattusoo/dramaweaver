@@ -45,24 +45,28 @@
 3. 用 Read 的 `offset`/`limit` 只读该节（通常 <200 行）。
 4. 只有跨章节任务才整读。整读 `docs/API.md`（约 1,300 行）会消耗数万 tokens。
 
-## 4. 文档清单与规模（2026-12-05 快照）
+## 4. 文档清单与量级（量级防衰减；精确行数现查 `wc -l` 或见 inventory）
 
-| 文档 | 行数（约） | 角色 | 读取方式 |
-|---|---:|---|---|
-| `CLAUDE.md` | 87 | 每次会话规则（技术栈/命令/硬约束 + 入口地图） | 自动 |
-| `docs/engineering/repo-index.md` | 144 | 仓库语义索引 | 整读（小） |
-| `docs/engineering/repo-index.inventory.md` | 994（生成） | 机械清单 + 文档章节索引 | 按 app/节 grep |
-| `docs/API.md` | 1,343 | 端点契约 | 按节 |
-| `docs/DEPLOY.md` | 176 | 部署 | 按节 |
-| `docs/harness/README.md` | 212 | harness 库说明 + 卡片索引 | 整读 |
-| `docs/harness/experience-cards.md` | 375 | 经验卡片 | 按 HX 定位 |
-| `docs/harness/decision-log.md` | 233 | 决策记录 | 按 D 定位 |
-| `docs/harness/verification-ledger.md` | 23 | 真实环境验证台账 | 整读（小） |
-| `docs/engineering/rework-retrospective-2026-11.md` | 553 | 返工复盘 | 按节 |
-| `docs/engineering/implementation-pitfalls.md` | 57 | 实施坑速查（跨变更复用） | 整读（小） |
-| `docs/engineering/harness-engineering-review-2026-12.md` | 267 | harness 最佳实践对照与路线图 | 先读 §0/§3/§4 |
-| `docs/engineering/spec-review-process.md` | 90 | spec 独立审查流程与覆盖矩阵 | 整读（小） |
-| `docs/engineering/harness-metrics.md` | 48 | harness 指标记录与月度复盘 | 整读（小） |
-| `docs/engineering/assistant-tool-eval.md` | 46 | assistant 工具选择 eval 说明 | 整读（小） |
-| `docs/research/*.md` | 318–821 | 外部调研快照 | 先读结论摘要 |
-| `docs/evaluation.md` | 44 | 评估说明 | 整读（小） |
+> 手抄精确数字必然衰减（2026-12-06 实测：当天触碰的行数引用 100% 漂移，见 D-024）。
+> 本表只标量级（小 ≤100 / 中 ≤500 / 大 >500），由 `harness_audit.py` DOC-011 机械核对。
+> 文件级精确清单唯一权威源：`repo-index.inventory.md`（`python scripts/repo_index.py --write` 生成）。
+
+| 文档 | 量级 | 角色 | 读取方式 |
+|---|---|---|---|
+| `CLAUDE.md` | 小 | 每次会话规则（技术栈/命令/硬约束 + 入口地图） | 自动 |
+| `docs/engineering/repo-index.md` | 中 | 仓库语义索引 | 整读（小） |
+| `docs/engineering/repo-index.inventory.md` | 大（生成） | 机械清单 + 文档章节索引 | 按 app/节 grep |
+| `docs/API.md` | 大 | 端点契约 | 按节 |
+| `docs/DEPLOY.md` | 中 | 部署 | 按节 |
+| `docs/harness/README.md` | 中 | harness 库说明 + 卡片索引 | 整读 |
+| `docs/harness/experience-cards.md` | 中 | 经验卡片 | 按 HX 定位 |
+| `docs/harness/decision-log.md` | 中 | 决策记录 | 按 D 定位 |
+| `docs/harness/verification-ledger.md` | 小 | 真实环境验证台账 | 整读（小） |
+| `docs/engineering/rework-retrospective-2026-11.md` | 大 | 返工复盘 | 按节 |
+| `docs/engineering/implementation-pitfalls.md` | 小 | 实施坑速查（跨变更复用） | 整读（小） |
+| `docs/engineering/harness-engineering-review-2026-12.md` | 中 | harness 最佳实践对照与路线图 | 先读 §0/§3/§4 |
+| `docs/engineering/spec-review-process.md` | 小 | spec 独立审查流程与覆盖矩阵 | 整读（小） |
+| `docs/engineering/harness-metrics.md` | 小 | harness 指标记录与月度复盘 | 整读（小） |
+| `docs/engineering/assistant-tool-eval.md` | 小 | assistant 工具选择 eval 说明 | 整读（小） |
+| `docs/research/*.md` | 大 | 外部调研快照 | 先读结论摘要 |
+| `docs/evaluation.md` | 小 | 评估说明 | 整读（小） |

@@ -212,6 +212,33 @@ def check_instruction_paths(findings: list[Finding]) -> None:
                 ))
 
 
+def check_doc_magnitude(findings: list[Finding]) -> None:
+    """DOC-011：docs/README.md §4 文档清单的量级标注与实际行数一致。
+
+    手抄精确行数必然衰减（2026-12-06 实测当天触碰条目 100% 漂移，D-024），
+    故清单只标量级（小 ≤100 / 中 ≤500 / 大 >500）；本检查机械核对量级与
+    实际行数，防止量级本身再漂移。research/*.md 通配行跳过。
+    """
+    text = read(DOCS_README)
+    if not text:
+        return
+    row_re = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*(小|中|大)", re.MULTILINE)
+    for match in row_re.finditer(text):
+        target, mag = match.group(1), match.group(2)
+        # 表内路径以仓库根为基准（CLAUDE.md、docs/...），不是相对 docs/README.md
+        path = (ROOT / target).resolve()
+        if "*" in target or not path.exists():
+            continue
+        lines = line_count(path)
+        actual = "小" if lines <= 100 else ("中" if lines <= 500 else "大")
+        if actual != mag:
+            findings.append(Finding(
+                "error", "DOC-011",
+                f"量级漂移：{target} 标注「{mag}」，实际 {lines} 行（{actual}）",
+                rel(DOCS_README),
+            ))
+
+
 def check_inventory(findings: list[Finding]) -> None:
     text = read(INVENTORY)
     if not text:
@@ -240,6 +267,7 @@ def main() -> int:
     check_indexes(findings)
     check_skill_refs(findings)
     check_instruction_paths(findings)
+    check_doc_magnitude(findings)
     check_inventory(findings)
 
     errors = [f for f in findings if f.level == "error"]

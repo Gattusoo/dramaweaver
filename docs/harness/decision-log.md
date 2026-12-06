@@ -30,6 +30,7 @@
 | D-021 | 将 fresh-eyes spec 审查流程固化为仓库文档与门禁 |
 | D-022 | 模糊需求先质询（grilling）后立项，不默认用户的问题定义正确 |
 | D-023 | 上下文焦虑防护（R8.5）+ 补齐 lint 验证层（ruff 进门禁） |
+| D-024 | 手抄精确数字降为量级（小/中/大），DOC-011 机械核对 |
 
 ## 2026-11-29 建立经验库与首轮决策
 
@@ -193,6 +194,13 @@
 - **理由**：Anthropic 观察"上下文焦虑"——agent 感觉上下文快满会匆忙结束、跳过验证、选简单方案；本仓库 R1-R10 全是"怎么验证"，没有一条管"上下文不够时怎么办"。lint 层此前从未存在（memory 曾记"ruff 不可用未跑"，quality_gate 不查），agent 每次都静默跳过这层验证——"验证手段没告诉 agent"的实例。
 - **影响**：`CLAUDE.md`（R8.5）、skill Guardrails、`pyproject.toml`（ruff dev 依赖）、`scripts/quality_gate.py`（lint 检查）。
 - **后续**：ruff 首跑存量代码会暴露大量历史告警——按 warning 处理（不阻塞归档），只要求**新增/修改文件**零新增告警（ratchet 语义，与 CROSS_APP_RULES 一致）。
+
+### D-024 手抄精确数字降为量级，机械核对量级
+
+- **决策**：文档清单与 repo-index §3 的手抄精确行数/文件数全部降为**量级**（小 ≤100 / 中 ≤500 / 大 >500）；精确数字唯一权威源是 `repo-index.inventory.md`（`repo_index.py --write` 生成）。`harness_audit.py` 新增 DOC-011 机械核对量级与实际行数，漂移即 error。
+- **理由**：手抄精确数字必然衰减——2026-12-06 实测：当天被触碰的行数引用 100% 漂移（decision-log 233→250、pitfalls 57→63、API.md 1,343→1,358、repo-index §3 creation 104→141 文件）。要求"改文件的人同步更新所有引用数字的文档"是把防衰减寄托在自觉上；量级比精确数字慢几个数量级变化，量级+机械核对才是可持续形态。比没有文档更危险的是过时的文档。
+- **影响**：`docs/README.md` §4（行数列改量级列）、`docs/engineering/repo-index.md` §3（规模列改量级）、`scripts/harness_audit.py`（DOC-011）。
+- **后续**：DOC-011 首跑即抓到 2 处真漂移（repo-index 148 行越线、review 文档量级标错）已修正；量级阈值（100/500）若造成频繁跨档告警，再调档位。
 
 ---
 

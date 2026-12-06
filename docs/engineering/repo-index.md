@@ -33,14 +33,17 @@
 
 ## 3. App 职责
 
-| App | 规模（生产/测试） | 职责 | 主入口 |
+> 规模列只标量级（小/中/大）防衰减；精确文件/行数/测试数唯一权威源是
+> `repo-index.inventory.md`（`python scripts/repo_index.py --write` 生成，随仓库刷新）。
+
+| App | 量级 | 职责 | 主入口 |
 |---|---|---|---|
-| `ai_gateway` | 17 文件 / 3,877 行；10 测试 | 多供应商 AI 网关：协议优先适配器、路由与故障转移、限流、熔断、缓存、成本、凭证、SSRF 防护 | `adapters.py`、`gateway.py`、`router.py`、`views.py` |
-| `billing` | 16 / 1,085；5 测试 | 钱包、额度、计费闸、告警、过期 hold | `services/gate.py`、`services/wallet.py`、`services/quotas.py` |
-| `core` | 23 / 1,500；4 测试 | JWT 认证、系统权限、通用工具（媒体/加密/分页/异常/URL 安全） | `system/views/auth.py`、`utils/` |
-| `creation` | 104 / 32,906；70 测试 | 核心域：短剧结构、资产、小说工作区、画布/导演台/多轨剪辑、生成流水线、assistant harness | `views/`、`models/`、`pipeline/`、`assistant/` |
-| `distribution` | 10 / 946；1 测试 | 字幕、发布渠道、发布流程、格式适配、成本分析 | `views.py`、`publication.py`、`subtitles.py` |
-| `public_api` | 5 / 292；1 测试 | 匿名只读公开区（不鉴权） | `views.py`、`urls.py` |
+| `ai_gateway` | 中 | 多供应商 AI 网关：协议优先适配器、路由与故障转移、限流、熔断、缓存、成本、凭证、SSRF 防护 | `adapters.py`、`gateway.py`、`router.py`、`views.py` |
+| `billing` | 小 | 钱包、额度、计费闸、告警、过期 hold | `services/gate.py`、`services/wallet.py`、`services/quotas.py` |
+| `core` | 中 | JWT 认证、系统权限、通用工具（媒体/加密/分页/异常/URL 安全） | `system/views/auth.py`、`utils/` |
+| `creation` | 大 | 核心域：短剧结构、资产、小说工作区、画布/导演台/多轨剪辑、生成流水线、assistant harness | `views/`、`models/`、`pipeline/`、`assistant/` |
+| `distribution` | 小 | 字幕、发布渠道、发布流程、格式适配、成本分析 | `views.py`、`publication.py`、`subtitles.py` |
+| `public_api` | 小 | 匿名只读公开区（不鉴权） | `views.py`、`urls.py` |
 
 ## 4. 关键接缝（高频改动入口）
 
