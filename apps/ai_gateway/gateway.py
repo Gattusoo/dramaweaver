@@ -3,6 +3,7 @@
 统一编排：路由 -> 熔断检查 -> 限流 -> 适配器调用（指数退避重试）
 -> 失败降级 -> 成本记录。
 """
+import inspect
 import json
 import logging
 import time
@@ -10,6 +11,7 @@ import time
 from .adapters import build_adapter
 from .circuit_breaker import CircuitBreaker
 from .cost_tracker import record_cost
+from .errors import AIGatewayError
 from .rate_limiter import RateLimiter
 from .redis_client import get_store
 from .router import (
@@ -28,13 +30,6 @@ RATE_LIMIT_WAIT = 5
 # 降级事件日志 Redis key
 FAILOVER_EVENTS_KEY = "ai_gateway:failover_events"
 FAILOVER_EVENTS_MAX = 200
-
-
-class AIGatewayError(Exception):
-    def __init__(self, message, provider_type=None, attempts=None):
-        super().__init__(message)
-        self.provider_type = provider_type
-        self.attempts = attempts or []
 
 
 def log_failover(from_provider_id, to_provider_id, reason, store=None):
@@ -192,6 +187,21 @@ class AIGateway:
             attempts=attempts,
         )
 
+    def _make_adapter(self, provider, model, provider_type):
+        """构造适配器并传入 model/能力；兼容只接受单参的测试 fake。"""
+        factory = self.adapter_factory
+        try:
+            parameters = inspect.signature(factory).parameters.values()
+            supports_model = any(
+                p.name == "model" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in parameters
+            )
+        except (TypeError, ValueError):
+            supports_model = False
+        if supports_model:
+            return factory(provider, model=model, capability=provider_type)
+        return factory(provider)
+
     # ── per-provider attempt ──────────────────────────────────────────────
     def _try_provider(self, provider_type, model, provider, payload, **ctx):
         """Attempt one provider with rate-limit wait + backoff retry."""
@@ -211,7 +221,7 @@ class AIGateway:
         # 0 表示不重试；仅未配置（None）时使用默认值
         retry_count = 3 if provider.retry_count is None else provider.retry_count
         try:
-            adapter = self.adapter_factory(provider)
+            adapter = self._make_adapter(provider, model, provider_type)
         except Exception as exc:  # noqa: BLE001
             self.limiter.release(provider.pk, acquired)
             self.breaker.release_probe(provider.pk)
@@ -229,12 +239,12 @@ class AIGateway:
                 # 服务费埋点（决策 18）：custom provider + 属主凭证 → emit service_fee 事件
                 try:
                     self._emit_service_fee(provider, **ctx)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.exception("服务费埋点失败（不影响已成功调用）: %s", exc)
                 # 成本记录失败不得触发 AI 重试（已计费），仅记录日志
                 try:
                     self._record_cost(model, provider, provider_type, result, **ctx)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.exception("记录成本失败（不影响已成功调用）: %s", exc)
                 return result, None
             except Exception as exc:  # noqa: BLE001
@@ -277,28 +287,47 @@ class AIGateway:
         return None, last_error
 
     def _invoke(self, adapter, model, provider_type, payload):
+        from .parameters import negotiate_params, public_effective
+
         params = dict(payload)
         params["model"] = model.model_name
+        negotiation = negotiate_params(model, provider_type, params)
+        params = negotiation["effective"]
+        # 严格契约标记透传适配器（TTS 按声明字段裁剪 payload）；不写回
+        # effective_params（其中只保留真实业务参数）。
+        adapter_params = params
+        if negotiation["strict"]:
+            adapter_params = {**params, "_negotiation": {"strict": True}}
         if provider_type == "LLM":
-            prompt = payload.get("prompt", "")
-            system_prompt = payload.get("system_prompt", "")
-            return adapter.generate(prompt, system_prompt, params)
-        if provider_type == "IMAGE":
-            prompt = payload.get("prompt", "")
-            refs = payload.get("reference_images") or []
-            return adapter.generate(prompt, refs, params)
-        if provider_type == "TTS":
-            text = payload.get("text", "")
-            voice_id = payload.get("voice_id", "")
-            return adapter.synthesize(text, voice_id, params)
-        if provider_type == "VIDEO":
-            image_url = payload.get("image_url", "")
-            return adapter.image_to_video(image_url, params)
-        if provider_type == "CHAT":
+            prompt = params.get("prompt", "")
+            system_prompt = params.get("system_prompt", "")
+            result = adapter.generate(prompt, system_prompt, adapter_params)
+        elif provider_type == "IMAGE":
+            prompt = params.get("prompt", "")
+            refs = params.get("reference_images") or []
+            result = adapter.generate(prompt, refs, adapter_params)
+        elif provider_type == "TTS":
+            text = params.get("text", "")
+            voice_id = params.get("voice_id", "")
+            result = adapter.synthesize(text, voice_id, adapter_params)
+        elif provider_type == "VIDEO":
+            image_url = params.get("image_url", "")
+            result = adapter.image_to_video(image_url, adapter_params)
+        elif provider_type == "CHAT":
             for key in ("messages", "system", "tools"):
                 params.pop(key, None)
-            return adapter.chat(payload["messages"], payload.get("system", ""), payload.get("tools"), params)
-        raise ValueError(f"未知 provider_type: {provider_type}")
+            result = adapter.chat(payload["messages"], payload.get("system", ""),
+                                  payload.get("tools"), params)
+        else:
+            raise ValueError(f"未知 provider_type: {provider_type}")
+        if isinstance(result, dict):
+            adapter_warnings = result.pop("_param_warnings", None) or []
+            result["_negotiation"] = {
+                "effective_params": public_effective(params),
+                "warnings": negotiation["warnings"] + list(adapter_warnings),
+                "strict": negotiation["strict"],
+            }
+        return result
 
     def _record_cost(self, model, provider, provider_type, result, **ctx):
         if not ctx.get("play"):
@@ -344,8 +373,8 @@ class AIGateway:
         """
         from django.conf import settings as dj_settings
 
-        from .models import ProviderVisibility
         from .credentials import resolve_credential
+        from .models import ProviderVisibility
 
         amount = int(getattr(dj_settings, "SERVICE_FEE_PER_CALL", 0) or 0)
         if amount <= 0:
@@ -376,7 +405,7 @@ class AIGateway:
             events.append(event)
             events = events[-FAILOVER_EVENTS_MAX:]  # 复用环形上限
             store.set("ai_gateway:service_fee_events", json.dumps(events))
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("service_fee 事件写 Redis 失败")
 
 

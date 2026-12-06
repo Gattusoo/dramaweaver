@@ -5,8 +5,8 @@
 - 通过 AI Gateway 调用对应适配器
 - 产出写入 Asset（READY），触发 Dispatcher 派发下游
 """
-import json
 import hashlib
+import json
 import logging
 import os
 import re
@@ -23,21 +23,42 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from apps.ai_gateway.gateway import AIGatewayError
 from apps.core.utils import media as media_utils
+from apps.distribution.models import (
+    Publication,
+    SubtitleSourceType,
+    SubtitleStatus,
+    SubtitleTrack,
+)
+
 from .models import (
-    Asset, AssetDependency, AssetLibrary, AssetStatus, AssetType, Character, Episode,
-    EpisodeStatus, MemberStatus, NovelChapter, PlayStatus, PlayMember, RelationType,
-    Scene, Shot, TaskRecord, TaskStatus,
+    Asset,
+    AssetDependency,
+    AssetLibrary,
+    AssetStatus,
+    AssetType,
+    Character,
+    EpisodeStatus,
+    MemberStatus,
+    NovelChapter,
+    PlayMember,
+    PlayStatus,
+    RelationType,
+    Shot,
+    TaskRecord,
+    TaskStatus,
 )
 from .pipeline.gen_params import resolve_gen_params
 from .pipeline.generation import fingerprint_of, normalize_spec, upstream_refs
 from .pipeline.local_backend import PAID_CHECKPOINT, _backend
 from .pipeline.script_draft import (
-    ScriptDraftError, normalize_character_name, script_draft_from_asset,
-    sync_scenes, validate_script_draft,
+    ScriptDraftError,
+    normalize_character_name,
+    script_draft_from_asset,
+    sync_scenes,
+    validate_script_draft,
 )
-from apps.ai_gateway.gateway import AIGatewayError
-from apps.distribution.models import Publication, SubtitleSourceType, SubtitleStatus, SubtitleTrack
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +148,7 @@ def _finish(record, **fields):
         from .pipeline.dispatcher import _billing_settle
         try:
             _billing_settle(record)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("TaskRecord#%s 计费对账异常", record.pk)
     # 工作台 Stage B1（任务 4.2）：任务终态只标脏清单，延迟到保存/导出时刷新
     try:
@@ -162,7 +183,7 @@ def _billing_settle_safe(record):
     from .pipeline.dispatcher import _billing_settle
     try:
         _billing_settle(record)
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.exception("TaskRecord#%s 计费对账异常（取消）", record.pk)
 
 
@@ -179,7 +200,7 @@ def _run(record_id, work):
         _mark_cancelled(record)
         logger.info("TaskRecord#%s 渲染被取消", record_id)
         return None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if _retry_pending(exc):
             logger.warning("TaskRecord#%s 瞬时失败，待 Celery 自动重试: %s", record_id, exc)
             raise
@@ -314,7 +335,7 @@ def _maybe_vision_review(play, asset, shot=None):
     except VisionUnavailable as exc:
         logger.info("视觉质检跳过 asset=%s: %s", getattr(asset, "pk", None), exc)
         return None
-    except Exception:  # noqa: BLE001 — 质检失败绝不影响生成任务
+    except Exception:
         logger.exception("视觉质检失败 asset=%s", getattr(asset, "pk", None))
         return None
 
@@ -452,7 +473,7 @@ def generate_episode_script(record_id):
         )
         try:
             parsed = _parse_json(result["text"])
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise ValueError(f"剧本 JSON 解析失败：{exc}") from exc
         try:
             draft = validate_script_draft(
@@ -864,11 +885,16 @@ def generate_image(record_id):
             metadata["gen_params"] = resolved["effective"]
         if resolved["unsupported_params"]:
             metadata["unsupported_params"] = resolved["unsupported_params"]
+        negotiation = result.get("_negotiation") or {}
+        if negotiation.get("warnings"):
+            metadata["model_param_warnings"] = negotiation["warnings"]
         asset = Asset.objects.create(
             play=play, episode=shot.scene.episode, scene=shot.scene, shot=shot,
             asset_type=AssetType.IMAGE, status=AssetStatus.READY, artifact_url=url,
-            metadata=metadata, cost=result.get("cost", 0),
-            parameters={k: v for k, v in resolved["effective"].items()},
+            metadata=metadata,
+            parameters={**resolved["effective"],
+                        **(negotiation.get("effective_params") or {})},
+            cost=result.get("cost", 0),
             generation_spec=spec, input_fingerprint=fp,
             storage_key=storage_key, content_sha256=content_sha,
         )
@@ -969,11 +995,13 @@ def generate_tts(record_id):
             "TTS", config, play=play, task_record=record, shot=shot,
             text=shot.dialogue, voice_id=voice_id,
         )
-        from apps.core.utils.storage import save_artifact
         audio = result.get("audio_bytes")
         url = result.get("url", "")
         duration = result.get("duration_seconds", 0) or (result.get("usage") or {}).get("audio_seconds", 0)
         metadata = {"usage": result.get("usage", {})}
+        negotiation = result.get("_negotiation") or {}
+        if negotiation.get("warnings"):
+            metadata["model_param_warnings"] = negotiation["warnings"]
         storage_key, content_sha = "", ""
         if audio:
             # 入库前校验并以探测时长为准，不信任适配器自报（D12）
@@ -987,7 +1015,8 @@ def generate_tts(record_id):
         asset = Asset.objects.create(
             play=play, episode=shot.scene.episode, scene=shot.scene, shot=shot,
             asset_type=AssetType.AUDIO, status=AssetStatus.READY, artifact_url=url,
-            metadata=metadata, cost=result.get("cost", 0),
+            metadata=metadata, parameters=negotiation.get("effective_params") or {},
+            cost=result.get("cost", 0),
             generation_spec=spec, input_fingerprint=fp,
             storage_key=storage_key, content_sha256=content_sha,
         )
@@ -1235,6 +1264,7 @@ def _download(url, path, play_pk=None):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     if url.startswith(("http://", "https://")):
         import httpx
+
         from apps.core.utils.url_safety import check_peer, check_url
         current = url
         for _ in range(_MAX_REDIRECTS + 1):
@@ -1251,8 +1281,7 @@ def _download(url, path, play_pk=None):
                     continue
                 resp.raise_for_status()
                 with open(path, "wb") as fh:
-                    for chunk in resp.iter_bytes():
-                        fh.write(chunk)
+                    fh.writelines(resp.iter_bytes())
                 return path
         raise ValueError(f"重定向次数超过 {_MAX_REDIRECTS}")
     import shutil
@@ -1426,12 +1455,16 @@ def _video_segment(tmp, shot, image_asset, config, duration, canvas=None):
     except Exception as exc:  # noqa: BLE001
         logger.warning("图生视频失败，降级 Ken Burns: %s", exc)
         return None
-    if not isinstance(result, dict) or not result.get("url"):
+    if not isinstance(result, dict) or not (result.get("url") or result.get("video_bytes")):
         logger.warning("图生视频无产物，降级 Ken Burns")
         return None
     try:
-        path = _download(result["url"], tmp / f"v_{shot.pk}.mp4",
-                         play_pk=shot.scene.episode.play_id)
+        if result.get("video_bytes"):
+            path = tmp / f"v_{shot.pk}.mp4"
+            path.write_bytes(result["video_bytes"])
+        else:
+            path = _download(result["url"], tmp / f"v_{shot.pk}.mp4",
+                             play_pk=shot.scene.episode.play_id)
         # 不信任供应商返回时长：探测真实时长，再 tpad/trim 到计划时长
         return _video_input_segment(path, "body", planned=duration, canvas=canvas)
     except Exception as exc:  # noqa: BLE001
@@ -2189,8 +2222,8 @@ def export_composition(record_id):
 
 
 def _export_composition(record):
+    from .models import Clip, Composition, TrackKind
     from .pipeline import timeline as TL
-    from .models import Clip, Composition, Track, TrackKind
 
     comp = Composition.objects.select_related("play", "episode").get(
         pk=(record.input_summary or {}).get("composition_id"))
@@ -2413,7 +2446,10 @@ def generate_subtitle(record_id):
         # 字幕轨就绪（合成烧录所需）后继续素材齐备时的合成编排；
         # 若素材尚未齐备或已在进行中合成，本调用为空操作。
         # creator flow（auto_advance=false）下合成为显式步骤，这里不得后台补派。
-        from .pipeline.dispatcher import auto_advance_enabled, maybe_dispatch_video_compose
+        from .pipeline.dispatcher import (
+            auto_advance_enabled,
+            maybe_dispatch_video_compose,
+        )
         if auto_advance_enabled(episode.play):
             try:
                 maybe_dispatch_video_compose(episode)
@@ -2684,7 +2720,7 @@ def _build_hls(tmp, master, style, tag):
 
 
 # 创作助手轮次任务（注册到 Celery：worker 通过 shortplay.tasks 自动发现）
-from .assistant.runner import run_assistant_turn  # noqa: E402,F401
+from .assistant.runner import run_assistant_turn  # noqa: F401
 
 # ─── 评估报告（Phase 1.7）：每周聚合评估指标（JSON 报告，无需PDF依赖）──────────
 
@@ -2697,7 +2733,9 @@ def generate_evaluation_report(days=7, play_id=None):
     import json as _json
     from datetime import datetime
     from pathlib import Path
+
     from django.conf import settings as _s
+
     from apps.creation.assistant.evaluation import aggregate_metrics
 
     data = aggregate_metrics(play_id, days)

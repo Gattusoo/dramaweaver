@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """成本优化测试（2026-11-22-backend-cost-optimization）。
 
 覆盖：多级模型选择（选档/回退/不支持工具跳过）、SmartCache（精确命中/过期/
@@ -8,7 +7,7 @@
 """
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
@@ -34,9 +33,9 @@ def _config(owner, tiers=None):
                                       assistant_models=tiers or {})
 
 
-def _llm(provider, name, model_name="m", supports_tools=True):
+def _llm(provider, name, model_name=None, supports_tools=True):
     return AIModel.objects.create(
-        provider=provider, model_name=model_name, display_name=name,
+        provider=provider, model_name=model_name or name, display_name=name,
         model_type="LLM", is_active=True,
         capabilities={"supports_tools": supports_tools})
 
@@ -90,8 +89,8 @@ class SelectModelTests(TestCase):
     def test_runner_tier_wiring(self):
         """runner 循环按复杂度选档：agent_config 配 small 档后 gateway.chat 收到 model。"""
         from apps.creation.assistant import runner as RN
-        from apps.creation.models import TaskRecord, TaskType
         from apps.creation.assistant.models import AssistantSession
+        from apps.creation.models import TaskRecord, TaskType
 
         owner = _user("rw_owner")
         play = Play.objects.create(title="t", created_by=owner)
@@ -107,7 +106,7 @@ class SelectModelTests(TestCase):
             input_summary={"session_id": session.pk})
         RN._save(session, "user", [{"type": "text", "text": "简单的改动"}], record)
         AssistantSession.objects.filter(pk=session.pk).update(running_task=record)
-        import apps.creation.assistant.events as events
+        from apps.creation.assistant import events
         events.set_backend(events.MemoryStreams())
         self.addCleanup(events.set_backend, None)
         seen_models = []
@@ -358,6 +357,7 @@ class CostFlagWiringTests(TestCase):
 
     def test_env_template_has_keys(self):
         from pathlib import Path
+
         import conf
         template = Path(conf.__file__).parent / "env.example.py"
         self.assertTrue(template.is_file())
