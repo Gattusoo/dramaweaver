@@ -231,8 +231,8 @@
 
 | 被取代 | 取代者 | 原因 |
 |---|---|---|
-| D-019（TTS 为创作必需） | D-020 | 用户 2026-12-02 拍板 TTS 可选；原生音频/静音+字幕都是合法成片形态 |
-| R1 提及的 8.2 前端任务在 policy-approvals change 内 | 已迁 shortplayweb | 前端契约归前端 OpenSpec（仓库边界） |
+| 【D-019】TTS 为创作必需（详见原条目） | D-020 | 用户 2026-12-02 拍板 TTS 可选；原生音频/静音+字幕都是合法成片形态 |
+| 【R1 注】policy-approvals change 内的 8.2 前端任务 | 已迁 shortplayweb | 前端契约归前端 OpenSpec（仓库边界） |
 
 ---
 
