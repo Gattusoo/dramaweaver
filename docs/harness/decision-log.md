@@ -32,6 +32,7 @@
 | D-023 | 上下文焦虑防护（R8.5）+ 补齐 lint 验证层（ruff 进门禁） |
 | D-024 | 手抄精确数字降为量级（小/中/大），DOC-011 机械核对 |
 | D-025 | 任务边界：R2 扩 WIP=1（同时实施只一个 change）+ 归档门禁接 `--require-complete` |
+| D-026 | 功能清单式边界：不建第二事实源（OpenSpec 四件套承担），evidence 腿接进归档流程（metrics record） |
 
 ## 2026-11-29 建立经验库与首轮决策
 
@@ -209,6 +210,13 @@
 - **理由**：R2 原文只管提交粒度（一 change 一 commit），不管「同时推进几个、顺手改什么」——2026-12-05 矩阵 #11 判 ✅ 是误判。真实事故：RC-9「初始交付横向铺开，没有先打通一条纵向切片」与复盘波 2「单轮 10–15 项跨模块修复引发回归」，根因都是实施宽度失控。`--require-complete` 早已实现（TASK-002）却未接进任何门禁命令——潜伏能力没接线，等于没有。
 - **影响**：`CLAUDE.md`（R2 扩写 + §2 归档命令 + 溯源行）、skill `SKILL.md` step 2、review 文档矩阵 #11 改判、本条。
 - **后续**：下个归档实跑 `--require-complete` 验证阻断语义；若「立项未启动不限」的边界出现歧义（如部分任务已勾），回填本条细化。
+
+### D-026 功能清单式边界：不建第二事实源，evidence 腿接进归档流程
+
+- **决策**：不引入独立功能清单文件（feature_list.json / docs/features.md），OpenSpec 四件套继续作为唯一功能清单：behavior=spec Scenario、verification=R3 门禁命令 + 任务「测试：」条目、state=终态机械门控（`--require-complete` + 全量测试 + fresh-eyes 测试保真）、粒度=Scenario 一行 + 函数级任务（已生效惯例，无返工事故证据不新增规则）。**唯一接线**：归档完成后 `harness_metrics.py record --change <name>` 进 SKILL step 7——evidence 腿（commit+输出）此前只靠 R2 留 commit，趋势数据 3 条后断档。
+- **理由**：独立清单与 OpenSpec tasks 双轨在 2026-12-05 已裁决为第二事实源（矩阵 #9、§5）；用户方案的逐任务 state 门控（agent 不能自改 passing）在本仓库由终态门控承担——任务 verification 是「跑套件」而非单 curl，逐任务执行器需重排 60 个 change 格式，收益已被终态红灯 + 测试保真审查接住。真实缺口只有 evidence 断档：metrics 脚本落地当天记 3 条后，此后 20 个 commit 零记录，潜伏能力没接线（与 `--require-complete` 未接线同型，D-025）。
+- **影响**：skill `SKILL.md` step 7（metrics record 命令）、本条；不新增 CLAUDE.md 规则。
+- **后续**：下个归档实跑 metrics record 验证接线；月度复盘（harness-metrics.md §3）首跑时看记录数是否随归档增长。
 
 ---
 

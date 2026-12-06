@@ -84,6 +84,8 @@ python manage.py test apps
 **结论**：可归档 / 不可归档（阻塞项）
 ```
 
+归档完成后补一条 evidence 记录：`python scripts/harness_metrics.py record --change <change>`（落 harness-metrics.jsonl，月度复盘用；不含密钥/隐私）。
+
 ## Guardrails
 
 - 有 error 不得标记完成/归档；warning 必须逐条确认。
