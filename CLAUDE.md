@@ -56,7 +56,7 @@ python scripts/harness_audit.py                # 指令与文档卫生：行数�
 - **R2 一 change 一 commit（或按任务组多个）**：message 含 change 名；归档前不 squash；单 commit >20 文件或 >1000 行先拆分。
 - **R3 归档门禁**：见 §2，未过不得归档。
 - **R8 Flaky 即缺陷**：复跑定位、修根因、补回归；不允许「重跑就过」或 skip。
-- **R8.5 上下文焦虑防护**：上下文接近上限时禁止"匆忙收尾"——不得跳过验证、不得降级成简单方案、不得把"看起来没问题"当完成。正确动作：把当前状态（已完成/未完成/下一步/验证状态）写到 tasks.md 或 memory，明说"未完成，因上下文"，交给下个会话继续；完成定义只认 R3 门禁，不认自我感觉。
+- **R8.5 上下文焦虑防护**：上下文接近上限时禁止"匆忙收尾"——不得跳过验证、不得降级成简单方案、不得把"看起来没问题"当完成。正确动作：把当前状态（已完成/未完成/下一步/验证状态）写到 tasks.md 或 memory，明说"未完成，因上下文"，交给下个会话继续；已知问题必须落任务挂点（所在 change 的 tasks 或 memory），不得只留在对话里；完成定义只认 R3 门禁，不认自我感觉。
 - **R10 三态话术**：回复只用「已验证 / 未验证 / 模拟验证」；仅经 fakeredis/mock 的路径（Redis、Celery、Edge TTS、真实模型、worker kill、Windows 本地模式）登记 `docs/harness/verification-ledger.md`（owner/环境/截止）。
 - **权限 / 状态 / 字段开关 / 测试路径 / 同类扫描**：执行清单不在此，归档前由 skill 按条件加载 `references/permission-matrix.md`、`status-lifecycle.md`、`wiring-checklist.md`、`structural-migration.md`、`scan-recipes.md`（见 §7）。
 

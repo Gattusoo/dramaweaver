@@ -38,7 +38,8 @@
 
 - [ ] 5.1 全仓 `send_task(/apply_async/.delay(` 调用点核对过闸；全仓 TaskRecord 终态写点核对对账；全仓「置回 PENDING 重发」路径核对过闸+剥旧 hold；结果（已覆盖/修复点/合法旁路）写进本节
 - [ ] 5.2 `docs/API.md`：cancel/retry-failed/resume 的计费语义（退款/过闸）补一句；`docs/harness/verification-ledger.md` 登记待真实验证项：Celery beat 真实运行、resume_run/resume_adaptation 修复后真实链路、worker 心跳（明确「模拟验证」与「已验证」边界）
-- [ ] 5.3 `quality_gate --runtime` 0 error；`openspec validate --all --strict` 通过；全量 `manage.py test apps` exit 0
+- [ ] 5.3 shared 语义测试 hermetic 化：`test_quota_gates`/`test_billing_wiring` 中约 22 个验证 shared 计费行为的用例补显式 `@override_settings(IS_LOCAL_MODE=False, ENABLE_BILLING_HOLD=True, CREATION_TASK_BACKEND="celery")`（与 `test_local_worker.py::test_shared_celery_task_id_semantics` 同型；2026-12-06 本机 local 模式全量 23 失败的根因，详见 `docs/engineering/implementation-pitfalls.md` 环境节）
+- [ ] 5.4 `quality_gate --runtime` 0 error；`openspec validate --all --strict` 通过；全量 `manage.py test apps` exit 0
 
 ## 同类扫描结果（5.1 填）
 
