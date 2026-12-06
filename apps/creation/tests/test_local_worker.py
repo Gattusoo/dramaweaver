@@ -60,8 +60,11 @@ class LocalExecutionModelTests(C1Fixture, TestCase):
         """RECOVERY_REQUIRED 进入 TaskStatus choices（迁移已扩 choices）。"""
         self.assertIn(TaskStatus.RECOVERY_REQUIRED, TaskStatus.values)
 
+    @override_settings(IS_LOCAL_MODE=False, CREATION_TASK_BACKEND="celery",
+                       ENABLE_BILLING_HOLD=True)
     def test_shared_celery_task_id_semantics(self):
-        """shared 路径 celery_task_id 语义不变：send 成功即写 id。"""
+        """shared 路径 celery_task_id 语义不变：send 成功即写 id。
+        显式声明 shared 后端，避免本机 conf/env.py 的 local 模式改变派发路径（R7）。"""
         record = self.mk_record()
         from apps.creation.pipeline import dispatcher
         with patch("application.celery.app.send_task",
