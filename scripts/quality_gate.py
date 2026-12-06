@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -496,18 +497,72 @@ def check_git(change: str | None, findings: list[Finding]) -> None:
 # 运行时检查
 # ---------------------------------------------------------------------------
 
-def check_lint(findings: list[Finding]) -> None:
-    """RUNTIME-004：ruff 检查工作区改动文件（ratchet：存量不动，改动文件零新增告警）。
+def _ruff_json(
+    ruff: str,
+    *,
+    paths: list[str] | None = None,
+    stdin_text: str | None = None,
+    stdin_filename: str | None = None,
+) -> tuple[list[dict] | None, str]:
+    """运行 ruff 并解析 JSON 输出；返回 (错误列表, 错误文本)。"""
+    cmd = [ruff, "check", "--no-cache", "--output-format=json"]
+    if stdin_text is not None:
+        cmd.extend(["--stdin-filename", stdin_filename or "", "-"])
+    else:
+        cmd.extend(paths or [])
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(ROOT), input=stdin_text, capture_output=True, text=True,
+            timeout=120, encoding="utf-8", errors="replace", check=False,
+        )
+    except FileNotFoundError:
+        return None, f"命令不存在：{cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return None, f"命令超时：{' '.join(cmd)}"
+    if proc.returncode not in (0, 1):
+        return None, (proc.stdout or "") + (proc.stderr or "")
+    try:
+        return json.loads(proc.stdout or "[]"), ""
+    except json.JSONDecodeError:
+        return None, (proc.stdout or "") + (proc.stderr or "")
 
-    lint 层此前缺失（D-023）：agent 静默跳过这层验证。只查 git 改动文件，
-    存量历史告警不阻塞归档；ruff 不可用时降级为 warning（不静默跳过）。
+
+def _lint_records(errors: list[dict], sources: dict[str, str]) -> list[dict]:
+    """把 ruff JSON 错误转成稳定指纹：文件 + 规则 + 源码行文本（忽略行号漂移）。"""
+    records = []
+    for err in errors:
+        filename = err.get("filename", "")
+        path = Path(filename).resolve()
+        try:
+            rel = path.relative_to(ROOT).as_posix()
+        except ValueError:
+            rel = Path(filename).as_posix()
+        row = (err.get("location") or {}).get("row") or 0
+        lines = sources.get(rel, "").splitlines()
+        text = lines[row - 1].strip() if 0 < row <= len(lines) else ""
+        records.append({
+            "file": rel,
+            "line": row,
+            "code": err.get("code", ""),
+            "text": text,
+        })
+    return records
+
+
+def check_lint(findings: list[Finding]) -> None:
+    """RUNTIME-004：ruff ratchet 检查（D-023）。
+
+    只要求改动文件**零新增**告警：以 `git show HEAD:<path>` 的版本为基线，
+    逐个文件跑 ruff（新文件基线为空），按「文件 + 规则 + 源码行文本」比对。
+    存量历史告警不阻塞归档（warning），只有新增告警才是 error。
+    ruff 不可用时降级为 warning（不静默跳过）。
     """
-    rc, out = _run(["git", "diff", "--name-only", "HEAD"], timeout=30)
+    _rc, out = _run(["git", "diff", "--name-only", "HEAD"], timeout=30)
     changed = [
         ln.strip() for ln in out.splitlines()
         if ln.strip().endswith(".py") and Path(ln.strip()).exists()
     ]
-    rc, out = _run(["git", "ls-files", "--others", "--exclude-standard"], timeout=30)
+    _rc, out = _run(["git", "ls-files", "--others", "--exclude-standard"], timeout=30)
     changed += [
         ln.strip() for ln in out.splitlines()
         if ln.strip().endswith(".py") and Path(ln.strip()).exists()
@@ -522,14 +577,70 @@ def check_lint(findings: list[Finding]) -> None:
             "ruff 不可用（uv add --dev ruff），lint 跳过——验证层缺口，勿静默视为通过"
         ))
         return
-    rc, out = _run([ruff, "check", "--no-cache", *changed], timeout=120)
-    if rc == 0:
-        findings.append(Finding("info", "RUNTIME-004", f"通过：ruff check（{len(changed)} 个改动文件）"))
-    else:
-        tail = "\n".join(out.strip().splitlines()[-20:])
+
+    current_sources = {
+        rel: Path(rel).read_text(encoding="utf-8", errors="replace") for rel in changed
+    }
+    current_errors, err_text = _ruff_json(ruff, paths=changed)
+    if current_errors is None:
+        findings.append(Finding(
+            "error", "RUNTIME-004", f"ruff 执行失败，无法解析输出：\n{err_text[-2000:]}"
+        ))
+        return
+    current_records = _lint_records(current_errors, current_sources)
+
+    baseline_records: list[dict] = []
+    for rel in changed:
+        code, baseline = _run(["git", "show", f"HEAD:{rel}"], timeout=30)
+        if code != 0:
+            baseline = ""  # 新文件：基线为空
+        errors, err_text = _ruff_json(
+            ruff, stdin_text=baseline, stdin_filename=rel
+        )
+        if errors is None:
+            findings.append(Finding(
+                "warning", "RUNTIME-004",
+                f"无法计算 ruff 基线（{rel}），该文件按严格检查：{err_text[-500:]}"
+            ))
+            errors = []
+        baseline_records.extend(
+            _lint_records(errors, {rel: baseline})
+        )
+
+    baseline_pool = Counter(
+        (r["file"], r["code"], r["text"]) for r in baseline_records
+    )
+    new_records = []
+    for rec in current_records:
+        key = (rec["file"], rec["code"], rec["text"])
+        if baseline_pool[key] > 0:
+            baseline_pool[key] -= 1
+        else:
+            new_records.append(rec)
+
+    total_existing = len(baseline_records)
+    if new_records:
+        shown = new_records[:15]
+        lines = "\n".join(
+            f"{r['file']}:{r['line']} [{r['code']}] {r['text'][:120]}"
+            for r in shown
+        )
+        more = f"\n… 另有 {len(new_records) - len(shown)} 条" if len(new_records) > len(shown) else ""
         findings.append(Finding(
             "error", "RUNTIME-004",
-            f"失败：ruff check（{len(changed)} 个改动文件）\n{tail}"
+            f"失败：新增 {len(new_records)} 条 ruff 告警"
+            f"（{len(changed)} 个改动文件；存量 {total_existing} 条按 D-023 ratchet 不阻塞）\n"
+            f"{lines}{more}"
+        ))
+    elif total_existing:
+        findings.append(Finding(
+            "warning", "RUNTIME-004",
+            f"通过：ruff ratchet（{len(changed)} 个改动文件无新增告警；"
+            f"存量 {total_existing} 条按 D-023 不阻塞）"
+        ))
+    else:
+        findings.append(Finding(
+            "info", "RUNTIME-004", f"通过：ruff check（{len(changed)} 个改动文件，零告警）"
         ))
 
 
