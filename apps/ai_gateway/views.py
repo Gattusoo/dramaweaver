@@ -3,7 +3,8 @@ import logging
 import time
 from datetime import timedelta
 
-from django.db.models import Avg, Count, DurationField, ExpressionWrapper, F, Sum
+from django.db import models as dj_models
+from django.db.models import Avg, DurationField, ExpressionWrapper, F, Sum
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -12,23 +13,23 @@ from rest_framework.response import Response
 
 from apps.core.system.permissions import IsAdminOnly
 from apps.core.utils.pagination import CustomPagination
-
 from apps.creation.models import TaskRecord
 from apps.creation.views.base import PlayScopedViewSet
 
-from django.db import models as dj_models
-
 from .adapters import build_adapter
-from .circuit_breaker import CircuitBreaker, CLOSED, OPEN, HALF_OPEN
+from .circuit_breaker import OPEN, CircuitBreaker
 from .gateway import read_failover_events
 from .http import safe_request
-from .models import AIProvider, AIModel, CostRecord
+from .models import AIModel, AIProvider, CostRecord
 from .rate_limiter import RateLimiter
 from .redis_client import get_store
 from .router import supports_tools
 from .security import classify_test_error
 from .serializers import (
-    AIModelCreationSerializer, AIModelSerializer, AIProviderSerializer, CostRecordSerializer,
+    AIModelCreationSerializer,
+    AIModelSerializer,
+    AIProviderSerializer,
+    CostRecordSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -157,6 +158,72 @@ class AIModelViewSet(viewsets.ModelViewSet):
     queryset = AIModel.objects.all()
     permission_classes = [IsAdminOnly]
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        from .lifecycle import model_references
+        references = model_references(instance)
+        if references:
+            return Response(
+                {
+                    "detail": "model_in_use: 模型被智能体配方引用，请先解除引用",
+                    "references": references,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        instance.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=False, methods=["post"], url_path="bulk")
+    def bulk(self, request):
+        """批量启停/删除：enable/disable 幂等；delete 逐项引用保护。"""
+        from .lifecycle import model_references
+
+        raw_ids = request.data.get("ids")
+        action = request.data.get("action")
+        if action not in ("enable", "disable", "delete"):
+            return Response(
+                {"detail": "action 必须是 enable/disable/delete"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return Response(
+                {"detail": "ids 必须是非空数组"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        ids = []
+        for value in raw_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": f"非法模型 id: {value}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        models = {m.pk: m for m in AIModel.objects.filter(pk__in=ids)}
+        updated, deleted, blocked = [], [], []
+        for model_id in ids:
+            instance = models.get(model_id)
+            if instance is None:
+                blocked.append({"id": model_id, "reason": "not_found"})
+                continue
+            if action == "delete":
+                references = model_references(instance)
+                if references:
+                    blocked.append({"id": model_id, "references": references})
+                else:
+                    instance.delete()
+                    deleted.append(model_id)
+            else:
+                target = action == "enable"
+                if instance.is_active != target:
+                    instance.is_active = target
+                    instance.save(update_fields=["is_active"])
+                updated.append(model_id)
+        return Response(
+            {"action": action, "updated": updated, "deleted": deleted,
+             "blocked": blocked}
+        )
+
 
 class CostRecordViewSet(PlayScopedViewSet):
     serializer_class = CostRecordSerializer
@@ -215,14 +282,14 @@ def _provider_status(provider, breaker, limiter):
 @api_view(["GET"])
 @permission_classes([IsAdminOnly])
 def supported_adapters(request):
-    """GET /api/ai-gateway/adapters/ — 列出可选供应商/适配器类型。"""
-    from .adapters import SUPPORTED_ADAPTERS
+    """GET /api/ai-gateway/adapters/ — 按能力族列出线协议（厂商名不再作为可选项）。"""
+    from .protocols import PROTOCOLS
 
-    items = [
-        {"adapter_type": key, "label": label}
-        for key, label in SUPPORTED_ADAPTERS.items()
-    ]
-    return Response({"count": len(items), "adapters": items})
+    groups = {"LLM": [], "IMAGE": [], "TTS": [], "VIDEO": [], "CUSTOM": []}
+    for key, info in PROTOCOLS.items():
+        family = info["family"] or "CUSTOM"
+        groups.setdefault(family, []).append({"protocol": key, "label": info["label"]})
+    return Response({"count": len(PROTOCOLS), "protocols": groups})
 
 
 @api_view(["GET"])
@@ -282,43 +349,172 @@ def provider_test(request, pk):
 
     start = time.time()
     tools_mode = request.data.get("mode") == "tools"
+    model_id = request.data.get("model_id")
     try:
-        adapter = build_adapter(provider)
-        if provider.provider_type == "LLM" and tools_mode:
-            model = next((m for m in provider.models.filter(is_active=True) if supports_tools(m)), None)
+        from .adapters import resolve_runtime_protocol
+        if model_id not in (None, ""):
+            try:
+                model_id = int(model_id)
+            except (TypeError, ValueError):
+                return Response({"detail": f"model_not_found: 非法 model_id {model_id}"},
+                                status=status.HTTP_400_BAD_REQUEST)
+            model = provider.models.filter(pk=model_id, is_active=True).first()
             if model is None:
+                return Response(
+                    {"detail": "model_not_found: 模型不属于该供应商、不存在或已下线"},
+                    status=status.HTTP_400_BAD_REQUEST)
+        else:
+            model = provider.models.filter(
+                is_active=True, model_type=provider.provider_type
+            ).order_by("id").first()
+            if model is None:
+                return Response(
+                    {"success": False, "latency_ms": 0,
+                     "error": "no_model_for_provider_type: 该供应商没有与默认类型匹配的启用模型"}
+                )
+        test_type = model.model_type
+        api_protocol = resolve_runtime_protocol(provider, model, test_type)
+        adapter = build_adapter(provider, model=model, capability=test_type)
+        echo = {
+            "model_id": model.pk,
+            "model_name": model.model_name,
+            "model_type": model.model_type,
+            "api_protocol": api_protocol,
+        }
+        if test_type == "LLM" and tools_mode:
+            if not supports_tools(model):
                 return Response({"success": False, "latency_ms": 0, "supports_tools": False,
-                                 "error": "该供应商没有标记 supports_tools 的模型"})
+                                 "error": "该模型未标记 supports_tools", **echo})
             result = adapter.chat(
                 [{"role": "user", "content": "调用 ping 工具"}], "You are a test.",
                 [{"name": "ping", "description": "连通性测试", "input_schema": {"type": "object", "properties": {}}}],
                 {"model": model.model_name, "max_tokens": 64},
             )
-            return Response({"success": True, "latency_ms": int((time.time() - start) * 1000), "error": None,
-                             "supports_tools": True, "stop_reason": result.get("stop_reason")})
-        model = provider.models.filter(is_active=True).order_by("id").first()
-        if provider.provider_type in ("LLM", "IMAGE") and model is None:
-            return Response({"success": False, "latency_ms": 0, "error": "该供应商没有启用的模型"})
-        if provider.provider_type in ("IMAGE", "VIDEO") and not request.data.get("confirm_cost"):
+            return Response({"success": True, "latency_ms": int((time.time() - start) * 1000),
+                             "error": None, "supports_tools": True,
+                             "stop_reason": result.get("stop_reason"), **echo})
+        if test_type in ("IMAGE", "VIDEO") and not request.data.get("confirm_cost"):
             return Response({"success": False, "latency_ms": 0, "requires_confirm": True,
-                             "error": "图像/视频连通性测试会产生一次真实生成费用，请传 confirm_cost=true 确认"})
-        if provider.provider_type == "LLM":
+                             "error": "图像/视频连通性测试会产生一次真实生成费用，请传 confirm_cost=true 确认",
+                             **echo})
+        if test_type == "LLM":
             adapter.generate("ping", "You are a test.", {"model": model.model_name, "max_tokens": 5})
-        elif provider.provider_type == "TTS":
+        elif test_type == "TTS":
             adapter.synthesize("测试", "test_voice", {"duration_seconds": 0})
-        elif provider.provider_type == "IMAGE":
+        elif test_type == "IMAGE":
             adapter.generate("ping", [], {"model": model.model_name})
-        elif provider.provider_type == "VIDEO":
+        elif test_type == "VIDEO":
             adapter.image_to_video("https://example.com/ping.png", {"duration": 1}, wait=False)
         latency_ms = int((time.time() - start) * 1000)
-        return Response({"success": True, "latency_ms": latency_ms, "error": None})
-    except Exception as exc:  # noqa: BLE001 — 分类脱敏，不回显原始 str(exc)（防内网信息泄露）
-        logger.warning("provider_test provider=%s 失败: %s", pk, exc)
+        return Response({"success": True, "latency_ms": latency_ms, "error": None, **echo})
+    except Exception as exc:
+        logger.exception("provider_test provider=%s 失败", pk)
         return Response(
             {"success": False, "latency_ms": int((time.time() - start) * 1000),
              "error": classify_test_error(exc)},
             status=status.HTTP_200_OK,
         )
+
+
+# ─── 协议探测 ────────────────────────────────────────────────────────────────
+
+def _probe_options(data):
+    """解析 deep/deep_model 选项；返回 (deep, deep_model, error_response)。"""
+    deep = data.get("deep", False)
+    if not isinstance(deep, bool):
+        return False, None, Response(
+            {"detail": "invalid_probe_target: deep 必须是布尔值"},
+            status=status.HTTP_400_BAD_REQUEST)
+    deep_model = None
+    if "deep_model" in data:
+        from .probe import validate_deep_model
+
+        value = data.get("deep_model")
+        ok, _reason = validate_deep_model(value)
+        if not ok:
+            return False, None, Response(
+                {"detail": "invalid_deep_model: deep_model 必须是非空字符串、长度 ≤128、"
+                           "仅允许字母/数字/点/下划线/连字符且不能是 . 或 .."},
+                status=status.HTTP_400_BAD_REQUEST)
+        deep_model = value
+    return deep, deep_model, None
+
+
+@api_view(["POST"])
+@permission_classes([IsAdminOnly])
+def provider_probe(request, pk):
+    """POST /api/ai-gateway/providers/{id}/probe/ — 已保存供应商协议探测。
+
+    使用库内 base_url 与平台 Key（忽略请求体 base_url）；custom 属主凭证解析
+    另立 change，取不到平台 Key 返回 400 no_credential。只读、默认零计费。
+    """
+    from .probe import run_probe
+
+    try:
+        provider = AIProvider.objects.get(pk=pk)
+    except AIProvider.DoesNotExist:
+        return Response({"detail": "provider 不存在"}, status=status.HTTP_404_NOT_FOUND)
+    api_key = (provider.api_key_encrypted or "").strip()
+    if not api_key:
+        return Response(
+            {"detail": "no_credential: 该供应商没有平台 Key，无法发起探测"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    deep, deep_model, error = _probe_options(request.data)
+    if error is not None:
+        return error
+    result = run_probe(
+        provider.base_url, api_key, visibility=provider.visibility,
+        provider=provider, deep=deep, deep_model=deep_model,
+    )
+    return Response(result)
+
+
+@api_view(["POST"])
+@permission_classes([IsAdminOnly])
+def probe_provider(request):
+    """POST /api/ai-gateway/providers/probe/ — 未保存目标探测（admin）。
+
+    body: {base_url, api_key, visibility, deep?, deep_model?}。key 仅用于本次
+    请求（不入库、不回显、不写日志）；未保存目标不享受 SAFE_FETCH_ALLOWED_HOSTS
+    白名单豁免。
+    """
+    from .probe import run_probe
+    from .security import validate_base_url
+
+    base_url = request.data.get("base_url")
+    if not isinstance(base_url, str) or not base_url.strip():
+        return Response(
+            {"detail": "invalid_probe_target: base_url 不能为空"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    base_url = base_url.strip()
+    ok, reason = validate_base_url(base_url)
+    if not ok:
+        return Response(
+            {"detail": f"invalid_probe_target: {reason}"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    visibility = request.data.get("visibility")
+    if visibility not in ("platform", "custom"):
+        return Response(
+            {"detail": "invalid_probe_target: visibility 必须是 platform/custom"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    api_key = request.data.get("api_key") or ""
+    if not isinstance(api_key, str):
+        return Response(
+            {"detail": "invalid_probe_target: api_key 必须是字符串"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    deep, deep_model, error = _probe_options(request.data)
+    if error is not None:
+        return error
+    result = run_probe(
+        base_url, api_key, visibility=visibility, provider=None,
+        deep=deep, deep_model=deep_model, allow_whitelist=False,
+    )
+    return Response(result)
 
 
 # ─── 模型发现 ────────────────────────────────────────────────────────────────
@@ -356,7 +552,8 @@ def import_provider_models(request, pk):
         return Response({"detail": "provider 不存在"}, status=status.HTTP_404_NOT_FOUND)
 
     data = request.data if isinstance(request.data, dict) else {}
-    from .model_catalog import ModelImportError, import_provider_models as _import
+    from .model_catalog import ModelImportError
+    from .model_catalog import import_provider_models as _import
     try:
         result = _import(
             provider,

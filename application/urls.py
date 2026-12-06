@@ -11,14 +11,14 @@ from rest_framework.routers import DefaultRouter
 
 from apps.ai_gateway import views as ai_gateway_views
 from apps.billing import views as billing_views
+
+# ─── 认证 ────────────────────────────────────────────────────────────────────
+from apps.core.system.views import auth as auth_views
 from apps.creation import views as creation_views
 from apps.creation.assistant import views as assistant_views
 from apps.distribution import analytics_views as distribution_analytics
 from apps.distribution import views as distribution_views
 from apps.public_api import urls as public_api_urls
-
-# ─── 认证 ────────────────────────────────────────────────────────────────────
-from apps.core.system.views import auth as auth_views
 
 auth_patterns = [
     path("auth/register/", auth_views.RegisterView.as_view(), name="auth-register"),
@@ -35,7 +35,9 @@ ai_gateway_patterns = [
     path("ai-models/creation/", ai_gateway_views.creation_models, name="ai-model-creation"),
     path("ai-gateway/status/", ai_gateway_views.ai_gateway_status, name="ai-gateway-status"),
     path("ai-gateway/adapters/", ai_gateway_views.supported_adapters, name="ai-gateway-adapters"),
+    path("ai-gateway/providers/probe/", ai_gateway_views.probe_provider, name="ai-gateway-provider-probe-unsaved"),
     path("ai-gateway/providers/<int:pk>/test/", ai_gateway_views.provider_test, name="ai-gateway-provider-test"),
+    path("ai-gateway/providers/<int:pk>/probe/", ai_gateway_views.provider_probe, name="ai-gateway-provider-probe"),
     path("ai-gateway/providers/<int:pk>/models/", ai_gateway_views.provider_models, name="ai-gateway-provider-models"),
     path("ai-gateway/providers/<int:pk>/models/import/", ai_gateway_views.import_provider_models, name="ai-gateway-provider-models-import"),
 ]
