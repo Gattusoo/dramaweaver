@@ -34,6 +34,7 @@
 | D-025 | 任务边界：R2 扩 WIP=1（同时实施只一个 change）+ 归档门禁接 `--require-complete` |
 | D-026 | 功能清单式边界：不建第二事实源（OpenSpec 四件套承担），evidence 腿接进归档流程（metrics record） |
 | D-027 | 防提前宣告：终止判定外部化已具备（合取门禁），层 3 全量证据落盘补 `--run-tests` |
+| D-028 | 审查发现升格通道成文：静默通过型坑 → 机械检查（pitfalls 两级处置） |
 
 ## 2026-11-29 建立经验库与首轮决策
 
@@ -225,6 +226,13 @@
 - **理由**：用户方案的「外部化终止判定/三层校验/可操作反馈」在 R3/R8.5/R10 + 合取门禁下均已具备，逐字照搬 CLAUDE.md「完成定义」节会与 R3/R8.5 重复形成双源。真缺口仅 evidence 最后一环（D-026 同型：潜伏能力没接线）。
 - **影响**：skill `SKILL.md` step 7 文案（`--run-tests` 建议）、review 矩阵 #29、本条；不新增 CLAUDE.md 规则。
 - **后续**：下个归档实跑 `record --run-tests` 看全量结果落盘形态；若 jsonl 单行过大再考虑截断 tail 字段。
+
+### D-028 审查发现升格为机械检查的通道成文
+
+- **决策**：pitfalls.md 实行两级处置——一次性坑留文档；「装错时**静默通过**」型或同类坑 ≥2 次/造成真实事故的，升格为机械检查（invariant 测试或 gate 检查项），升格后原条目加「已升格：<检查名>」标注。skill Guardrails 同步加升格原则。不进 CLAUDE.md（路由测试：无因「缺此规则」的 ≥2 次事故；升格语义跟着坑文档与 skill 走）。
+- **理由**：用户原则「每次审查发现新错误类型就自动化，一个月后 harness 比月初强」——本仓库有机发生过 3+ 次（flag 接线、delta 路径、包发现、flaky 即缺陷，均为返工复盘巧合驱动），但通道无文字，属「隐性约定没写下来，agent 无从遵守」型缺口。40+ 条 pitfalls 全停在人工查阅层；其中「local 模式跑 shared 测试静默失败」型坑机械可查且已致 23 失败事故，正在 billing 5.3 补修。
+- **影响**：`docs/engineering/implementation-pitfalls.md` 头部两级处置、skill `SKILL.md` Guardrails、本条。
+- **后续**：billing 5.3 修完后回看该坑是否值得升格（shared 语义测试缺显式 override 时 gate/检查应告警）；月度复盘时统计升格条数。
 
 ---
 

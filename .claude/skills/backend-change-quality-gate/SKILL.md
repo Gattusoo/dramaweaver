@@ -97,6 +97,7 @@ python manage.py test apps
 - 不得忽略 flaky；不得把未验证写成已验证。
 - 上下文接近上限时不得匆忙收尾：跳过验证、降级方案、"看起来没问题"都按未完成处理；把状态写到 tasks.md 交接（CLAUDE.md R8.5）。
 - 发现 spec 与实现冲突时，先更新 proposal/spec，再改代码。
+- 审查/复盘中发现的重复错误模式不只回写 pitfalls：「装错时静默通过」型坑升格为机械检查（invariant/gate，D-028）——harness 随每次审查变强。
 
 ## 维护（防止再次膨胀）
 
