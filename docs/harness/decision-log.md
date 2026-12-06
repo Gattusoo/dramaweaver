@@ -249,6 +249,8 @@
 | R-007 | Agent Loop 本身插件化（dsh 全插件） | 暂缓 | 当前 Django 单体收益低、复杂度高 | 多实现切换/多团队并行 |
 | R-008 | 直接修改内容数据（跳过提案） | 不采纳 | 破坏 stale/impacted/审批体系 | 无 |
 | R-009 | 新增 `request_user_input` 作为第二提问工具 | 不采纳 | 与 `ask_user` 语义重复，模型选择/恢复路径分叉 | 需要完全不同的输入协议且能证明无法复用 |
+| R-010 | A/B/C/D 主观评分等级制 | 不采纳 | 二元门禁（R3/R8.5）+ metrics 脚本计数已是「可量化」的可信版本；主观等级制造新主观层，「完成」回退为判断题 | 需要跨团队横向比较交付质量且 metrics 维度不足 |
+| R-011 | OpenTelemetry 标准化 harness 会话（trace/span + Jaeger 集成） | 不采纳 | 单人本地仓库无 Jaeger/Zipkin 诉求；harness-metrics.jsonl 结构化字段已承担「标准属性标注」；OTel SDK 重量级依赖 | 多人协作且需要跨会话分布式追踪时 |
 | R-010 | 照搬 Pi `submit_plan` 的 `control:{terminate:true}` | 不采纳 | 当前宿主没有该协议消费者；用 `ctx.plan_submitted` + outcome | 引入通用控制协议时 |
 | R-011 | 每次工具调用都强制 `plan_step_id` | 不采纳 | 只读研究不需要；行业无硬绑定先例 | 只读步骤也需要成本/归因时 |
 | R-012 | 把 Plan Mode 当安全边界 | 不采纳 | 无 sandbox；模式只是协作姿态，安全靠工具面/策略/审批 | 引入 sandbox/多租户 |
