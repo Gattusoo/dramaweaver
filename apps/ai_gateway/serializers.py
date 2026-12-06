@@ -3,7 +3,13 @@ from django.db import IntegrityError, transaction
 from rest_framework import serializers
 from rest_framework.exceptions import APIException
 
-from .models import AIModel, AIProvider, CostRecord, ProviderVisibility, UserProviderCredential
+from .models import (
+    AIModel,
+    AIProvider,
+    CostRecord,
+    ProviderVisibility,
+    UserProviderCredential,
+)
 from .security import validate_base_url
 
 
@@ -16,29 +22,87 @@ class ProtocolContractError(APIException):
 
 
 class AIModelSerializer(serializers.ModelSerializer):
+    # 兼容字段：旧客户端可用 adapter_type 写协议；读取回显归一后的协议（不落库）。
+    adapter_type = serializers.CharField(
+        required=False, allow_blank=True, write_only=False,
+        help_text="已弃用；写侧按旧别名归一为 api_protocol。",
+    )
+
     class Meta:
         model = AIModel
         fields = [
             "id", "provider", "model_name", "display_name", "model_type",
-            "api_protocol", "capabilities", "cost_config", "is_active", "created_at",
+            "api_protocol", "adapter_type", "capabilities", "cost_config",
+            "is_active", "created_at",
         ]
         read_only_fields = ["created_at"]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # 读侧回显：模型协议优先，否则继承 provider 解析结果（adapter_type 已弃用）。
+        from .protocols import resolve_model_protocol
+        data["adapter_type"] = resolve_model_protocol(
+            getattr(instance, "provider", None), instance) or ""
+        return data
+
     def validate(self, attrs):
+        from .protocols import PROTOCOL_ALIASES, PROTOCOLS, protocol_matches_type
+
         model_type = attrs.get("model_type") or getattr(self.instance, "model_type", None)
+        submitted_adapter = attrs.pop("adapter_type", None)
+        submitted_adapter = (submitted_adapter or "").strip().lower()
         if "api_protocol" in attrs:
             api_protocol = attrs.get("api_protocol") or None
             attrs["api_protocol"] = api_protocol
         else:
             api_protocol = getattr(self.instance, "api_protocol", None)
+        if submitted_adapter:
+            alias_protocol = PROTOCOL_ALIASES.get(submitted_adapter)
+            if alias_protocol is None and submitted_adapter in PROTOCOLS:
+                alias_protocol = submitted_adapter
+            if alias_protocol is None:
+                raise ProtocolContractError(f"未知的 adapter_type: {submitted_adapter}")
+            if api_protocol and api_protocol != alias_protocol:
+                raise ProtocolContractError(
+                    f"protocol_conflict: api_protocol={api_protocol} 与 "
+                    f"adapter_type={submitted_adapter}（归一为 {alias_protocol}）不一致")
+            if not api_protocol:
+                attrs["api_protocol"] = alias_protocol
+                api_protocol = alias_protocol
         if api_protocol:
-            from .protocols import PROTOCOLS, protocol_matches_type
             if api_protocol not in PROTOCOLS:
                 raise ProtocolContractError(
                     f"未知的 api_protocol: {api_protocol}")
             if model_type and not protocol_matches_type(api_protocol, model_type):
                 raise ProtocolContractError(
                     f"protocol_capability_mismatch: {api_protocol} 不属于 {model_type} 能力族")
+        # capabilities.parameters 结构校验与 source 归一（管理员写侧一律 manual）。
+        if "capabilities" in attrs:
+            capabilities = attrs.get("capabilities")
+            if not isinstance(capabilities, dict):
+                raise serializers.ValidationError(
+                    {"capabilities": ["capabilities 必须是对象。"]})
+            parameters = capabilities.get("parameters")
+            if parameters is not None:
+                from .parameters import validate_parameters_schema
+                ok, reason = validate_parameters_schema(parameters)
+                if not ok:
+                    raise serializers.ValidationError(
+                        {"capabilities": [f"parameters 非法: {reason}"]})
+                capabilities = {**capabilities,
+                                "parameters": {**parameters, "source": "manual"}}
+                attrs["capabilities"] = capabilities
+
+        # 应用层 (provider, model_name) 唯一校验（数据库约束兜底）。
+        provider = attrs.get("provider") or getattr(self.instance, "provider", None)
+        model_name = attrs.get("model_name") or getattr(self.instance, "model_name", None)
+        if provider is not None and model_name:
+            qs = AIModel.objects.filter(provider=provider, model_name=model_name)
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    {"model_name": ["该供应商下已存在同名模型。"]})
         return attrs
 
 
@@ -64,7 +128,7 @@ class AIProviderSerializer(serializers.ModelSerializer):
         model = AIProvider
         fields = [
             "id", "name", "provider_type", "adapter_type", "api_protocol",
-            "base_url", "api_key_encrypted",
+            "protocol_config", "base_url", "api_key_encrypted",
             "has_key", "visibility", "created_by", "is_active", "priority",
             "rate_limit", "timeout_seconds", "retry_count", "models", "created_at",
             "service_fee_per_call",
@@ -73,10 +137,10 @@ class AIProviderSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             "adapter_type": {
                 "help_text": (
-                    "适配器实现标识，如 openai / deepseek / claude / dall_e / seedream / flux / "
+                    "已弃用：写侧按旧别名归一为 api_protocol，读取回显归一后的协议。"
+                    "旧值如 openai / deepseek / claude / dall_e / seedream / flux / "
                     "cosyvoice / openai_tts / volcengine_doubao / minimax_tts / edge_tts / "
                     "kling / hailuo，或自定义 custom_openai(_image/_tts)。"
-                    "填好 base_url + api_key 后可用 GET .../providers/{id}/models/ 拉取模型列表。"
                 ),
             },
             "base_url": {
@@ -140,14 +204,40 @@ class AIProviderSerializer(serializers.ModelSerializer):
                     "base_url": "custom 行仅允许 https 公网地址（http 与内网均不允许）。"
                 })
 
+        from .protocols import (
+            PROTOCOL_ALIASES,
+            PROTOCOLS,
+            protocol_matches_type,
+            validate_protocol_config,
+        )
+
         if "api_protocol" in attrs:
             api_protocol = attrs.get("api_protocol") or None
             attrs["api_protocol"] = api_protocol
         else:
             api_protocol = (getattr(self.instance, "api_protocol", None)
                             if self.instance is not None else None)
+
+        # adapter_type 兼容写：归一为 api_protocol；同时提交且归一后不一致 → protocol_conflict
+        submitted_adapter = attrs.get("adapter_type")
+        conflict = None
+        if submitted_adapter is not None:
+            submitted_adapter = (submitted_adapter or "").strip().lower()
+            if submitted_adapter:
+                alias_protocol = PROTOCOL_ALIASES.get(submitted_adapter)
+                if alias_protocol is None and submitted_adapter in PROTOCOLS:
+                    alias_protocol = submitted_adapter
+                if alias_protocol is None:
+                    raise ProtocolContractError(
+                        f"未知的 adapter_type: {submitted_adapter}")
+                if api_protocol and api_protocol != alias_protocol:
+                    conflict = (api_protocol, submitted_adapter, alias_protocol)
+                if not api_protocol:
+                    attrs["api_protocol"] = alias_protocol
+                    api_protocol = alias_protocol
+
+        # 协议族校验先于冲突上报：显式 api_protocol 本身不合法时应报更具体的错误。
         if api_protocol and ("api_protocol" in attrs or "provider_type" in attrs):
-            from .protocols import PROTOCOLS, protocol_matches_type
             if api_protocol not in PROTOCOLS:
                 raise ProtocolContractError(
                     f"未知的 api_protocol: {api_protocol}")
@@ -157,6 +247,32 @@ class AIProviderSerializer(serializers.ModelSerializer):
                 raise ProtocolContractError(
                     f"protocol_capability_mismatch: {api_protocol} "
                     f"不属于 {provider_type} 能力族")
+        if conflict:
+            api, adapter, alias = conflict
+            raise ProtocolContractError(
+                f"protocol_conflict: api_protocol={api} 与 "
+                f"adapter_type={adapter}（归一为 {alias}）不一致")
+
+        # protocol_config 只允许 custom_openai；结构非法 400。
+        if "protocol_config" in attrs:
+            protocol_config = attrs.get("protocol_config") or {}
+            ok, reason = validate_protocol_config(protocol_config)
+            if not ok:
+                raise serializers.ValidationError({"protocol_config": [reason]})
+            if protocol_config:
+                effective = (
+                    api_protocol
+                    or (getattr(self.instance, "api_protocol", None)
+                        if self.instance is not None else None)
+                    or PROTOCOL_ALIASES.get((attrs.get("adapter_type")
+                                             or getattr(self.instance, "adapter_type", "")
+                                             or "").strip().lower())
+                )
+                if effective != "custom_openai":
+                    raise serializers.ValidationError({
+                        "protocol_config": ["仅 custom_openai 协议支持路径覆盖。"]
+                    })
+            attrs["protocol_config"] = protocol_config
 
         return attrs
 

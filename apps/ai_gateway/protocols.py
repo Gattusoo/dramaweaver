@@ -4,6 +4,7 @@ P1 先提供发现与导入所需的协议元数据、旧 adapter_type 别名归
 URL 拼接与路径插值模型名校验；P3 的适配器分发复用同一份定义。
 """
 import re
+from urllib.parse import unquote
 
 MODEL_TYPES = ("LLM", "IMAGE", "TTS", "VIDEO")
 
@@ -105,6 +106,73 @@ OPENAI_COMPAT_BY_TYPE = {
 }
 
 _PATH_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# custom_openai 允许覆盖的路径键及协议默认路径（未配置时使用）。
+PROTOCOL_CONFIG_KEYS = (
+    "models_path", "chat_path", "images_path", "audio_path", "videos_path",
+)
+CUSTOM_OPENAI_DEFAULT_PATHS = {
+    "models_path": "/models",
+    "chat_path": "/chat/completions",
+    "images_path": "/images/generations",
+    "audio_path": "/audio/speech",
+    "videos_path": "/videos",
+}
+
+
+def validate_protocol_config(value):
+    """校验 AIProvider.protocol_config（custom_openai 路径覆盖）。
+
+    返回 (ok, reason)。规则：对象；仅允许五个已知键；值为以 / 开头的相对路径，
+    不含 ``://``、字面或百分号编码的 ``..``、``?``、``#``、``\\``；unquote 并
+    归一后仍须以原配置路径开头（防 /a/../b 类越界）。
+    """
+    if value in (None, ""):
+        return True, ""
+    if not isinstance(value, dict):
+        return False, "protocol_config 必须是对象"
+    unknown = [k for k in value if k not in PROTOCOL_CONFIG_KEYS]
+    if unknown:
+        return False, f"protocol_config 含未知键: {', '.join(sorted(unknown))}"
+    for key in PROTOCOL_CONFIG_KEYS:
+        if key not in value:
+            continue
+        path = value[key]
+        if not isinstance(path, str) or not path:
+            return False, f"protocol_config.{key} 必须是非空字符串"
+        if not path.startswith("/"):
+            return False, f"protocol_config.{key} 必须以 / 开头"
+        decoded = unquote(path)
+        if "://" in decoded:
+            return False, f"protocol_config.{key} 不得包含 ://"
+        if ".." in decoded:
+            return False, f"protocol_config.{key} 不得包含 .."
+        if any(ch in decoded for ch in ("?", "#", "\\")):
+            return False, f"protocol_config.{key} 不得包含 ?、# 或 \\"
+        normalized = re.sub(r"/{2,}", "/", decoded)
+        # 逐段归一，若归一后不再以配置路径开头则说明存在穿越。
+        parts = []
+        for segment in normalized.split("/"):
+            if segment in ("", "."):
+                continue
+            if segment == "..":
+                return False, f"protocol_config.{key} 不得包含 .."
+            parts.append(segment)
+        rebuilt = "/" + "/".join(parts)
+        if not rebuilt.startswith(normalized):
+            return False, f"protocol_config.{key} 归一化后越界"
+    return True, ""
+
+
+def custom_openai_path(protocol_config, key):
+    """custom_openai 的路径覆盖读取；未配置/非法时回退协议默认路径。"""
+    if isinstance(protocol_config, dict):
+        value = protocol_config.get(key)
+        if isinstance(value, str) and value.startswith("/"):
+            ok, _ = validate_protocol_config({key: value})
+            if ok:
+                return value
+    return CUSTOM_OPENAI_DEFAULT_PATHS[key]
 
 
 def is_supported_protocol(protocol):

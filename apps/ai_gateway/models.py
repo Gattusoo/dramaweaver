@@ -45,6 +45,11 @@ class AIProvider(models.Model):
         help_text="线协议标识（如 openai_chat / anthropic_messages / gemini_generate）；"
                   "空表示按旧 adapter_type 别名解析。",
     )
+    protocol_config = models.JSONField(
+        "协议配置", default=dict, blank=True,
+        help_text="仅 custom_openai 的路径覆盖：models_path/chat_path/images_path/"
+                  "audio_path/videos_path（以 / 开头的相对路径）。",
+    )
     base_url = models.URLField("API地址")
     api_key_encrypted = models.TextField(
         "平台API密钥", blank=True, default="",
@@ -167,6 +172,11 @@ class AIModel(models.Model):
         db_table = "shortplay_aimodel"
         verbose_name = "AI模型"
         verbose_name_plural = "AI模型"
+        constraints = [  # noqa: RUF012 — Django Meta 约定，非可变类属性
+            models.UniqueConstraint(
+                fields=["provider", "model_name"], name="uniq_aimodel_provider_name"
+            ),
+        ]
 
     def __str__(self):
         return f"{self.display_name} ({self.provider.name})"
