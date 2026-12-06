@@ -185,6 +185,33 @@ def check_skill_refs(findings: list[Finding]) -> None:
             ))
 
 
+def check_instruction_paths(findings: list[Finding]) -> None:
+    """DOC-009/010：CLAUDE.md 与 SKILL.md 反引号里的代码路径必须存在。
+
+    知识与代码一起更新的机械保障：代码移动/重命名后，指令文件里的死引用
+    当场报 error（Stop hook 阻止带死引用结束），不靠人工记得改文档。
+    """
+    for path, code, label in ((CLAUDE, "DOC-009", "CLAUDE.md"), (SKILL, "DOC-010", "SKILL.md")):
+        text = read(path)
+        if not text:
+            continue
+        seen: set[str] = set()
+        for match in CODE_PATH_RE.finditer(text):
+            target = match.group(1).strip().split("#", 1)[0]
+            # 反引号里可能是整条命令（如 `scripts/repo_index.py --write`）：只取首个路径 token
+            target = target.split(" ")[0]
+            # 跳过通配/占位（<change-name>、apps/* 等）与目录前缀引用
+            if any(ch in target for ch in "*<>{}") or target.endswith("/"):
+                continue
+            if (ROOT / target).exists():
+                continue
+            if target not in seen:
+                seen.add(target)
+                findings.append(Finding(
+                    "error", code, f"{label} 引用的路径不存在：{target}", rel(path)
+                ))
+
+
 def check_inventory(findings: list[Finding]) -> None:
     text = read(INVENTORY)
     if not text:
@@ -212,6 +239,7 @@ def main() -> int:
     check_links(findings)
     check_indexes(findings)
     check_skill_refs(findings)
+    check_instruction_paths(findings)
     check_inventory(findings)
 
     errors = [f for f in findings if f.level == "error"]
