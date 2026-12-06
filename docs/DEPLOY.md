@@ -2,6 +2,20 @@
 
 > 项目骨架自 `restructure-dvadmin-skeleton` 变更（原 dvadmin 脚手架，现位于 apps/core/）起改为 `application/` 包，配置从环境变量 / `conf/env.py` 读取。
 
+## 0. 从零开始（新机器 / 新 clone）
+
+```bash
+uv sync                                # 1. 安装依赖（uv.lock 锁定；含 dev 组：fakeredis/ruff）
+cp conf/env.example.py conf/env.py     # 2. 本地配置（不入库；按 §2 调整，local 模式最小配置见下）
+uv run python manage.py migrate        # 3. 建库（SQLite 落 LOCAL_DATA_DIR；shared 指 DATABASES）
+uv run python manage.py check          # 4. 冒烟：配置解析与 app 装载无误
+uv run python manage.py test apps.core.system.tests.test_engineering_invariants   # 5. 测试框架就绪信号（9 tests OK）
+```
+
+- 会话环境自检：`uv run python scripts/harness_bootstrap.py`（分支 / 环境 / active changes / 待验证项）。
+- 完整验证（归档门禁）：见 `CLAUDE.md` §2；本机 local 模式跑测试须带 `DEPLOYMENT_MODE=shared`。
+- 初始化完成条件：能启动（§1）、能测试（上条 9 tests OK）、能看进度（bootstrap / `openspec list`）、能接手（bootstrap「下一步」+ change tasks）。
+
 ## 1. 启动入口
 
 - **Django**：`DJANGO_SETTINGS_MODULE=application.settings`
