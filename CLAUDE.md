@@ -18,6 +18,9 @@
 > 环境前提（会话开头跑 `python scripts/harness_bootstrap.py` 确认）：用 `.venv` 的 Python（工具 shell 未激活 venv 时裸 `python` 会 `ImportError`，用 `uv run python ...` 或 `.venv/Scripts/python.exe ...`）；本机 `conf/env.py` 为 local 模式时，跑测试/门禁须带 `DEPLOYMENT_MODE=shared`。
 
 ```bash
+# 首次准备
+uv sync                                                             # 安装依赖（含 dev；uv.lock 锁定）
+
 # 归档前门禁（必跑）
 python scripts/quality_gate.py --change <change-name> --runtime   # 含 check / makemigrations / openspec validate
 python manage.py test apps                                        # 全量单进程；至少一次 exit 0
@@ -45,6 +48,8 @@ python scripts/harness_audit.py                # 指令与文档卫生：行数�
 - 更新状态类文件用 **Edit 局部替换**，禁止 Write 整文件重写；全仓 LF（`.gitattributes`/`.editorconfig` 锁定）。
 
 ## 4. 硬约束（always-do；详细流程见 skill）
+
+> 溯源：R0→D-022、R1→D-021、R8.5→D-023；R2/R3/R8/R10 与 R4-R7/R9 源自 2026-12-01 返工复盘（`docs/engineering/rework-retrospective-2026-11.md` RC-1~10）。过期与取代记录见 decision-log。
 
 - **R0 模糊需求先质询后立项**：需求含糊（对象/边界/错误形态/非目标未定）先用 `grilling` skill 问清，不默认用户的问题定义就是正确的——先分析底层需求；猜出来的契约是返工第一来源。质询结论回填 proposal 的 Why/What。
 - **R1 先契约后代码**：行为改动先读 change 四件套；spec/design 定稿前须 fresh-eyes 独立审查（作者自审不计），`quality_gate.py` SPEC-005 检查。
@@ -75,13 +80,13 @@ python scripts/harness_audit.py                # 指令与文档卫生：行数�
 - **`.claude/rules/*.md`**：子系统专属约束，按 `paths:` 命中加载（现有 `ai-gateway.md`、`billing.md`）。
 - 新规则需证据（同类问题 ≥2 个 change 或一次真实事故）；与 skill / `openspec/config.yaml` 重复的内容删本处、留链接；规则冲突以 `docs/harness/decision-log.md` 最新决策为准；规则变更记入 decision-log（D-xxx）。
 
-## 7. 相关文档
+## 7. 相关文档（按需加载：一行描述 + 适用条件）
 
-- `docs/README.md` — 任务 → 文档 → 章节；大文件读取协议
-- `docs/engineering/repo-index.md` — 仓库语义索引
-- `docs/engineering/implementation-pitfalls.md` — 实施坑速查（写代码/测试前查；发现新坑回写）
-- `.claude/skills/backend-change-quality-gate/SKILL.md` — 归档前逐项 gate
-- `docs/engineering/spec-review-process.md` — fresh-eyes 流程、fail-closed 覆盖矩阵；审查用 `.claude/agents/spec-reviewer.md`
-- `.claude/settings.json` — hooks：阻止读 `.env`、Stop 时跑 `harness_audit.py`
-- `docs/harness/decision-log.md` — 架构决策（规则冲突裁决）
-- `docs/API.md` — 端点契约（顶部有阅读索引）
+- `docs/README.md` — 任务 → 文档 → 章节地图；**找文档先查这个**
+- `docs/engineering/repo-index.md` — 仓库语义索引；**找代码入口时**
+- `docs/engineering/implementation-pitfalls.md` — 实施坑速查；**写代码/测试前查，发现新坑回写**
+- `.claude/skills/backend-change-quality-gate/SKILL.md` — 归档门禁流程；**tasks 快全勾/归档前**
+- `docs/engineering/spec-review-process.md` — fresh-eyes 流程、fail-closed 覆盖矩阵（审查用 `.claude/agents/spec-reviewer.md`）；**spec/design 定稿前**
+- `docs/harness/decision-log.md` — 架构决策 D-001~（规则冲突以此为准）；**规则冲突/查规则来源与取代时**
+- `docs/API.md` — 端点契约（顶部有阅读索引）；**改 API/前端对契时**
+- `docs/harness/verification-ledger.md` — 真实环境验证台账；**声称已验证前**
