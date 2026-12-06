@@ -159,6 +159,7 @@ Harness engineering 指围绕 agent 的环境与反馈回路，而不只是提�
 | 26 | 并行工作 use worktree | 当前单工作区 | ◐ | P2：多个独立 change 并行时用 worktree；单 change 不必 |
 | 27 | 全自动自合并 / 跳过人工审查 | 不适用 | ⛔ | 保持人工归档与合并 |
 | 28 | 为每个 worktree 建 telemetry 栈 | 不适用 | ⛔ | 不引入；产品侧已有 run_journal/trace |
+| 29 | 防提前宣告：外部化终止判定 + 三层校验 + 可操作错误反馈 | R3/R8.5/R10 三态 + 合取门禁（`--runtime` 全层任一 error 即失败）+ gate 消息带修复指导 + metrics evidence（D-026/027）；「临时资源清理」信号无事故证据不加 | ✅ | 保持；归档 metrics record 建议带 `--run-tests`（D-027） |
 
 ## 4. 建议路线图（按投入产出排序）
 

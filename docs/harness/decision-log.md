@@ -33,6 +33,7 @@
 | D-024 | 手抄精确数字降为量级（小/中/大），DOC-011 机械核对 |
 | D-025 | 任务边界：R2 扩 WIP=1（同时实施只一个 change）+ 归档门禁接 `--require-complete` |
 | D-026 | 功能清单式边界：不建第二事实源（OpenSpec 四件套承担），evidence 腿接进归档流程（metrics record） |
+| D-027 | 防提前宣告：终止判定外部化已具备（合取门禁），层 3 全量证据落盘补 `--run-tests` |
 
 ## 2026-11-29 建立经验库与首轮决策
 
@@ -217,6 +218,13 @@
 - **理由**：独立清单与 OpenSpec tasks 双轨在 2026-12-05 已裁决为第二事实源（矩阵 #9、§5）；用户方案的逐任务 state 门控（agent 不能自改 passing）在本仓库由终态门控承担——任务 verification 是「跑套件」而非单 curl，逐任务执行器需重排 60 个 change 格式，收益已被终态红灯 + 测试保真审查接住。真实缺口只有 evidence 断档：metrics 脚本落地当天记 3 条后，此后 20 个 commit 零记录，潜伏能力没接线（与 `--require-complete` 未接线同型，D-025）。
 - **影响**：skill `SKILL.md` step 7（metrics record 命令）、本条；不新增 CLAUDE.md 规则。
 - **后续**：下个归档实跑 metrics record 验证接线；月度复盘（harness-metrics.md §3）首跑时看记录数是否随归档增长。
+
+### D-027 防提前宣告完成：终止判定外部化已具备，层 3 证据落盘补全
+
+- **决策**：不新增「三层不跳级」规则——本仓库门禁为**合取门禁**：`--runtime` 一次执行全层（静态检查+ruff → RUNTIME-001 check → 002 makemigrations → 003 validate → 全量测试），任一层 error 即整体 exit 1，数学上强于「不跳级」串行门控；R8.5 已明文「完成定义只认 R3 门禁，不认自我感觉」；R10 三态话术防「已验证」虚报。gate 消息已带修复指导（FLAG-005 指路 `# quality-gate: allow-unused`、RUNTIME-004 指路 `uv add --dev ruff`、失败带命令+exit code+输出尾部）。**唯一落地**：SKILL step 7 归档 metrics record 建议带 `--run-tests`——层 3 全量结果此前只留在 agent 回复里，外部化到 jsonl。「临时资源清理」运行时信号无 ≥2 次返工事故证据，路由测试不过，不加。
+- **理由**：用户方案的「外部化终止判定/三层校验/可操作反馈」在 R3/R8.5/R10 + 合取门禁下均已具备，逐字照搬 CLAUDE.md「完成定义」节会与 R3/R8.5 重复形成双源。真缺口仅 evidence 最后一环（D-026 同型：潜伏能力没接线）。
+- **影响**：skill `SKILL.md` step 7 文案（`--run-tests` 建议）、review 矩阵 #29、本条；不新增 CLAUDE.md 规则。
+- **后续**：下个归档实跑 `record --run-tests` 看全量结果落盘形态；若 jsonl 单行过大再考虑截断 tail 字段。
 
 ---
 

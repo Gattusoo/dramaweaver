@@ -84,7 +84,7 @@ python manage.py test apps
 **结论**：可归档 / 不可归档（阻塞项）
 ```
 
-归档完成后补一条 evidence 记录：`python scripts/harness_metrics.py record --change <change>`（落 harness-metrics.jsonl，月度复盘用；不含密钥/隐私）。
+归档完成后补一条 evidence 记录：`python scripts/harness_metrics.py record --change <change>`；归档时建议 `--run-tests`（全量结果落 harness-metrics.jsonl——层 3 完成证据外部化，不只留在回复里；不含密钥/隐私）。
 
 ## Guardrails
 
