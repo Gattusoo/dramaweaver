@@ -207,7 +207,7 @@ def _removed_flags() -> set[str]:
     if not TEST_CONFIG_PATH.exists():
         return set()
     text = TEST_CONFIG_PATH.read_text(encoding="utf-8", errors="ignore")
-    m = re.search(r"removed\s*=\s*\[(.*?)\]", text, re.S)
+    m = re.search(r"removed\s*=\s*\[(.*?)\]", text, re.DOTALL)
     if not m:
         return set()
     return set(re.findall(r'"(ENABLE_[A-Z0-9_]+)"', m.group(1)))
@@ -383,22 +383,22 @@ def check_write_actions(findings: list[Finding], *, strict: bool = False) -> Non
 # tasks.md 与 git 卫生
 # ---------------------------------------------------------------------------
 
-def check_tasks(change: str, findings: list[Finding], *, require_complete: bool) -> None:
+def check_tasks(change: str, findings: list[Finding], *, require_complete: bool) -> int:
     change_dir = CHANGES_DIR / change
     if not change_dir.exists():
         findings.append(Finding(
             "error", "TASK-000", f"未找到 change 目录：openspec/changes/{change}"
         ))
-        return
+        return 0
     tasks = change_dir / "tasks.md"
     if not tasks.exists():
         findings.append(Finding(
             "error", "TASK-001", "未找到 tasks.md", _rel(tasks)
         ))
-        return
+        return 0
     text = tasks.read_text(encoding="utf-8", errors="ignore")
-    total = len(re.findall(r"^\s*- \[[ xX]\]", text, re.M))
-    done = len(re.findall(r"^\s*- \[[xX]\]", text, re.M))
+    total = len(re.findall(r"^\s*- \[[ xX]\]", text, re.MULTILINE))
+    done = len(re.findall(r"^\s*- \[[xX]\]", text, re.MULTILINE))
     remaining = total - done
     level = "error" if require_complete and remaining else "info"
     findings.append(Finding(
@@ -406,13 +406,40 @@ def check_tasks(change: str, findings: list[Finding], *, require_complete: bool)
         f"tasks 完成度 {done}/{total}" + (f"，剩余 {remaining}" if remaining else ""),
         _rel(tasks),
     ))
+    return remaining
+
+
+# 设计冻结标记：design.md 中记录已完成 fresh-eyes 独立审查。
+_FRESH_EYES_TOKENS = ("fresh-eyes", "fresh eyes", "独立审查")
+
+
+def check_fresh_eyes(change: str, findings: list[Finding], *, tasks_remaining: int) -> None:
+    """spec 定稿前须经独立（fresh-eyes）审查；作者自审不计。
+
+    只在仍有未完成任务时检查（设计已冻结、进入实施阶段的 change）。
+    若 change 无 design.md（无设计文档的纯任务型变更）则跳过。
+    """
+    design = CHANGES_DIR / change / "design.md"
+    if not design.exists():
+        return
+    if tasks_remaining <= 0:
+        return
+    text = design.read_text(encoding="utf-8", errors="ignore").lower()
+    if any(tok in text for tok in _FRESH_EYES_TOKENS):
+        return
+    findings.append(Finding(
+        "warning", "SPEC-005",
+        "design 仍有未完成任务但未发现 fresh-eyes 独立审查记录；"
+        "spec 定稿前应经独立审查（见 docs/engineering/spec-review-process.md），并在 design.md 留证",
+        _rel(design),
+    ))
 
 
 def _run(cmd: list[str], *, timeout: int = 180) -> tuple[int, str]:
     try:
         proc = subprocess.run(
             cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="replace",
+            encoding="utf-8", errors="replace", check=False,
         )
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
     except FileNotFoundError:
@@ -469,6 +496,43 @@ def check_git(change: str | None, findings: list[Finding]) -> None:
 # 运行时检查
 # ---------------------------------------------------------------------------
 
+def check_lint(findings: list[Finding]) -> None:
+    """RUNTIME-004：ruff 检查工作区改动文件（ratchet：存量不动，改动文件零新增告警）。
+
+    lint 层此前缺失（D-023）：agent 静默跳过这层验证。只查 git 改动文件，
+    存量历史告警不阻塞归档；ruff 不可用时降级为 warning（不静默跳过）。
+    """
+    rc, out = _run(["git", "diff", "--name-only", "HEAD"], timeout=30)
+    changed = [
+        ln.strip() for ln in out.splitlines()
+        if ln.strip().endswith(".py") and Path(ln.strip()).exists()
+    ]
+    rc, out = _run(["git", "ls-files", "--others", "--exclude-standard"], timeout=30)
+    changed += [
+        ln.strip() for ln in out.splitlines()
+        if ln.strip().endswith(".py") and Path(ln.strip()).exists()
+    ]
+    if not changed:
+        findings.append(Finding("info", "RUNTIME-004", "无改动 .py 文件，跳过 lint"))
+        return
+    ruff = shutil.which("ruff") or str(Path(sys.executable).parent / "ruff.exe")
+    if not Path(ruff).exists():
+        findings.append(Finding(
+            "warning", "RUNTIME-004",
+            "ruff 不可用（uv add --dev ruff），lint 跳过——验证层缺口，勿静默视为通过"
+        ))
+        return
+    rc, out = _run([ruff, "check", "--no-cache", *changed], timeout=120)
+    if rc == 0:
+        findings.append(Finding("info", "RUNTIME-004", f"通过：ruff check（{len(changed)} 个改动文件）"))
+    else:
+        tail = "\n".join(out.strip().splitlines()[-20:])
+        findings.append(Finding(
+            "error", "RUNTIME-004",
+            f"失败：ruff check（{len(changed)} 个改动文件）\n{tail}"
+        ))
+
+
 def check_runtime(findings: list[Finding]) -> None:
     checks = [
         ("RUNTIME-001", [sys.executable, "manage.py", "check"]),
@@ -514,10 +578,12 @@ def main() -> int:
     check_flags(findings)
     check_write_actions(findings, strict=args.strict_permissions)
     if args.change:
-        check_tasks(args.change, findings, require_complete=args.require_complete)
+        remaining = check_tasks(args.change, findings, require_complete=args.require_complete)
+        check_fresh_eyes(args.change, findings, tasks_remaining=remaining)
     check_git(args.change, findings)
     if args.runtime:
         check_runtime(findings)
+        check_lint(findings)
 
     errors = [f for f in findings if f.level == "error"]
     warnings = [f for f in findings if f.level == "warning"]

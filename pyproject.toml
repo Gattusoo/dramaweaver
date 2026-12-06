@@ -23,4 +23,5 @@ dependencies = [
 [dependency-groups]
 dev = [
     "fakeredis==2.40.0",
+    "ruff>=0.17.6",
 ]
