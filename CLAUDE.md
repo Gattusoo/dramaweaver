@@ -15,12 +15,13 @@
 
 ## 2. 验证命令（Definition of Done）
 
-> 环境前提（会话开头跑 `python scripts/harness_bootstrap.py` 确认）：用 `.venv` 的 Python（工具 shell 未激活 venv 时裸 `python` 会 `ImportError`）；本机 `conf/env.py` 为 local 模式时，跑测试/门禁须带 `DEPLOYMENT_MODE=shared`。
+> 环境前提（会话开头跑 `python scripts/harness_bootstrap.py` 确认）：用 `.venv` 的 Python（工具 shell 未激活 venv 时裸 `python` 会 `ImportError`，用 `uv run python ...` 或 `.venv/Scripts/python.exe ...`）；本机 `conf/env.py` 为 local 模式时，跑测试/门禁须带 `DEPLOYMENT_MODE=shared`。
 
 ```bash
 # 归档前门禁（必跑）
 python scripts/quality_gate.py --change <change-name> --runtime   # 含 check / makemigrations / openspec validate
 python manage.py test apps                                        # 全量单进程；至少一次 exit 0
+DEPLOYMENT_MODE=shared python manage.py test apps                # local 机器上的全量写法
 
 # 常规
 python manage.py check

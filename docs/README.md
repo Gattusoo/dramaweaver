@@ -49,7 +49,7 @@
 
 | 文档 | 行数（约） | 角色 | 读取方式 |
 |---|---:|---|---|
-| `CLAUDE.md` | 121 | 每次会话规则 | 自动 |
+| `CLAUDE.md` | 87 | 每次会话规则（技术栈/命令/硬约束 + 入口地图） | 自动 |
 | `docs/engineering/repo-index.md` | 144 | 仓库语义索引 | 整读（小） |
 | `docs/engineering/repo-index.inventory.md` | 994（生成） | 机械清单 + 文档章节索引 | 按 app/节 grep |
 | `docs/API.md` | 1,343 | 端点契约 | 按节 |
