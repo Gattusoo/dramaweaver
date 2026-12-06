@@ -78,7 +78,7 @@ python scripts/harness_audit.py                # 指令与文档卫生：行数�
 - **CLAUDE.md（本文件）**：每次会话加载；目标 ≤150 行（`harness_audit.py` 检查）。
 - **`.claude/skills/backend-change-quality-gate/`**：归档门禁流程；SKILL.md ≤120 行，references 各 ≤80 行，按需加载。
 - **`.claude/rules/*.md`**：子系统专属约束，按 `paths:` 命中加载（现有 `ai-gateway.md`、`billing.md`）。
-- 新规则需证据（同类问题 ≥2 个 change 或一次真实事故）；与 skill / `openspec/config.yaml` 重复的内容删本处、留链接；规则冲突以 `docs/harness/decision-log.md` 最新决策为准；规则变更记入 decision-log（D-xxx）。
+- 新规则先过路由测试：**是否进专题文档/`.claude/rules/`/skill reference 更合适**（按需加载优先于常驻）？进 CLAUDE.md 需证据（同类问题 ≥2 个 change 或一次真实事故）且三要素齐备：来源（decision-log D-xxx）、适用条件（何时需要）、过期条件（决策被取代或证据模式消失即删）；与 skill / `openspec/config.yaml` 重复的内容删本处、留链接；规则冲突以 `docs/harness/decision-log.md` 最新决策为准；规则变更记入 decision-log（D-xxx）。
 
 ## 7. 相关文档（按需加载：一行描述 + 适用条件）
 
