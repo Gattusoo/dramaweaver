@@ -85,7 +85,7 @@ def _removed_flags() -> set[str]:
     if not TEST_CONFIG_PATH.exists():
         return set()
     text = TEST_CONFIG_PATH.read_text(encoding="utf-8", errors="ignore")
-    match = re.search(r"removed\s*=\s*\[(.*?)\]", text, re.S)
+    match = re.search(r"removed\s*=\s*\[(.*?)\]", text, re.DOTALL)
     if not match:
         return set()
     return set(re.findall(r'"(ENABLE_[A-Z0-9_]+)"', match.group(1)))
@@ -305,6 +305,91 @@ class WriteActionGuardTests(unittest.TestCase):
             problems, [],
             "以下写 action 未发现任何权限/归属守卫：\n" + "\n".join(problems),
         )
+
+
+# 跨 app 依赖边界（ratchet）：现有例外必须显式列文件；新增依赖越界即红灯。
+# 目的不是一次性消除历史环形依赖，而是阻止新的耦合继续增长。
+CROSS_APP_RULES = {
+    "apps.core": {
+        "forbidden": (
+            "apps.ai_gateway", "apps.billing", "apps.creation",
+            "apps.distribution", "apps.public_api",
+        ),
+        "allowed_files": (
+            "apps/core/system/signals.py",
+            "apps/core/system/management/commands/init.py",
+            "apps/core/utils/exception.py",
+        ),
+    },
+    "apps.ai_gateway": {
+        "forbidden": ("apps.creation", "apps.billing", "apps.distribution", "apps.public_api"),
+        "allowed_files": ("apps/ai_gateway/views.py",),
+    },
+    "apps.billing": {
+        "forbidden": ("apps.creation", "apps.distribution", "apps.public_api"),
+        "allowed_files": ("apps/billing/views/wallet.py",),
+    },
+    "apps.distribution": {
+        "forbidden": ("apps.billing", "apps.public_api"),
+        "allowed_files": (),
+    },
+    "apps.public_api": {
+        "forbidden": ("apps.ai_gateway", "apps.billing", "apps.distribution"),
+        "allowed_files": (),
+    },
+}
+
+
+def _imported_app_modules(path: Path):
+    """产出 (模块名, 行号)：只关心 apps.<app>.* 的绝对导入。"""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        modules: list[str] = []
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "apps":
+                modules = [f"apps.{alias.name}" for alias in node.names]
+            elif node.module:
+                modules = [node.module]
+        for module in modules:
+            parts = module.split(".")
+            if len(parts) >= 2 and parts[0] == "apps":
+                yield module, node.lineno
+
+
+class CrossAppDependencyTests(unittest.TestCase):
+    """阻止新增跨 app 私有依赖；历史例外按文件显式 allowlist。"""
+
+    def test_no_new_cross_app_dependencies(self):
+        problems = []
+        for path in _iter_production_py():
+            rel = path.relative_to(REPO).as_posix()
+            rule = next(
+                (value for prefix, value in CROSS_APP_RULES.items()
+                 if rel == prefix or rel.startswith(prefix + "/")),
+                None,
+            )
+            if rule is None or rel in rule["allowed_files"]:
+                continue
+            for module, lineno in _imported_app_modules(path):
+                app_root = ".".join(module.split(".")[:2])
+                if app_root in rule["forbidden"]:
+                    problems.append(f"{rel}:{lineno} -> {module}")
+        self.assertEqual(
+            problems, [],
+            "以下跨 app 依赖越界；新增依赖先评审并显式更新 "
+            "CROSS_APP_RULES allowlist，不要静默扩大耦合：\n" + "\n".join(problems),
+        )
+
+    def test_cross_app_allowlist_files_exist(self):
+        stale = [
+            file for rule in CROSS_APP_RULES.values()
+            for file in rule["allowed_files"] if not (REPO / file).exists()
+        ]
+        self.assertEqual(stale, [], "CROSS_APP_RULES 中登记的文件已不存在：\n"
+                         + "\n".join(f"- {file}" for file in stale))
 
 
 if __name__ == "__main__":
