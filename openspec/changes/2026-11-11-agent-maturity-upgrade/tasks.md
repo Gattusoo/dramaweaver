@@ -433,7 +433,7 @@
 - 企业外围**保留但不作为本地创作前置**：钱包/扣费、真实发布、公开播放统计、完整后台 RBAC、插件市场、WebSocket 协作、OTIO/Remotion 均不在本轮范围；不静默删除既有代码。
 - 前端只登记消费清单，由前端 agent 在前端 openspec 实施；后端不得修改前端仓库。
 
-### 当前规划与状态（2026-11-28 更新：助手手动压缩写权限已实施归档；后端无待实施变更）
+### 当前规划与状态（2026-12-06 更新：harness P0-1/P1-1/P1-2/change-set 已实施归档；creator-mvp-flow 已归档；provider-model-capability 实施中）
 
 | 变更 | 状态 | 任务 | 内容 |
 |---|---|---:|---|
@@ -454,6 +454,13 @@
 | `2026-11-25-backend-billing-error-contract-alignment` | ✅ 已实施并归档（2026-11-25） | 14/15（5.3 前端 curl 契约核对待前端 agent；6.2 归档已完成） | 402 默认 4001 / 4029 显式覆盖 + needed·balance 顶层；assistant 402 显式 business_code；Play start 迁移前只读预检（日限「已用完」/槽位只读探测/余额，拒绝保持 DRAFT 且不建 TaskRecord，created_by 空跳过）；pipeline 异步 FAILED 契约注释；AIProvider `service_fee_per_call`；adjust 中文校验文案；渲染器无 detail 错误保留业务码 |
 | `2026-11-25-backend-play-member-reaccept-unique` | ✅ 已实施并归档（2026-11-25） | 7/7 | 被移除成员重新受邀接受 500 修复：`accept_invitation` 改 `update_or_create((play,user))` 就地激活/改角色（不删历史行、不复活 STALE 提案）；新增重新加入/角色以最新邀请为准用例；同轮补属主降级保护（遗留 viewer 邀请接受 409）与转让后撤销新属主待处理邀请 |
 | `2026-11-25-backend-assistant-compact-write-permission` | ✅ 已实施并归档（2026-11-28） | 7/8（3.2 前端 smoke 复核待前端 agent） | 手动 `POST /assistant/sessions/{id}/compact/` 补 `can_write_play`：`_own()` → 写权限 403 → `active_task` 409；只读成员即使轮次运行中也 403；新用例覆盖 403 不写树/不调摘要、恢复写权限 200、409 树不变、权限先于运行态；`test_compaction` 既有 API 用例补属主成员行；docs/API.md 补 compact 段落；前端 `frontend-assistant-harness-consumption` 5.1 可复跑 |
+| `2026-11-29-backend-harness-tool-manifest` | ✅ 已实施并归档（2026-12-06） | 18/18 | Harness P0-1：40 内置工具 `ToolManifest`（category/risk/effect/confirmation/idempotent/reversible/cost/timeout/profile_tags）+ 6 能力 profile（`ENABLE_HARNESS_TOOL_PROFILES` 默认关）+ `manifest_hash`/`missing_manifests()` 覆盖率；spec assistant/tool-manifest 新建 |
+| `2026-11-29-backend-harness-policy-approvals` | ✅ 已实施并归档（2026-12-06） | 54/54 | Harness P1-1：`policy.py` 七步确定性决策（未登记/未知 fail-closed）+ `AssistantApproval`（绑 run/tool_use_id，CAS `APPROVED→CONSUMED`）+ `TaskStatus.WAITING_APPROVAL` 等待态 + approve/reject 入队恢复；spec assistant/approval、assistant/policy 新建 |
+| `2026-11-29-backend-harness-event-journal` | ✅ 已实施并归档（2026-12-06） | 54/54 | Harness P1-2（两阶段，含原 P0-2 RunSpec）：`AssistantRun`（run_spec/hash/lease）+ `RunEvent`（per-run seq、64KB 截断、敏感键过滤）+ `RunSnapshot`（折叠恢复上下文）+ resume API + 幂等提交（idempotency_key）+ prune 任务；spec assistant/event-journal、assistant/run-spec 新建 |
+| `2026-11-29-backend-assistant-change-set` | ✅ 已实施并归档（2026-12-06） | 59/59 | 助手原子变更集：跨实体意图打包单审阅单位（2-20 条提案操作，`ENABLE_CHANGE_SETS` 默认关）+ 聚合影响面/成本 + 单事务全有或全无 + 整组回滚/inverse + 七端点；spec assistant/change-set 新建 |
+| `2026-12-01-creator-mvp-flow` | ✅ 已实施并归档（2026-12-03） | 70/76（7.7 前端已迁 shortplayweb；8.x P1 未做） | 创作者五步向导（script→cast→storyboard→assets→compose）复用既有 pipeline：ScriptDraft 校验/中文解析、五步状态投影、blockers/warnings、幂等 run、TTS 可选化（D-020 `tts_enabled` 缺省 true，关=TTS 不派发/字幕按对白长度估算/静音合成）；全量 2083 OK；主 spec creation/creator-flow、production/script-draft |
+| `2026-12-03-backend-provider-model-metadata` | ✅ 已实施并归档（2026-12-03） | 后端 4.1-4.2（4.3 前端在 shortplayweb） | 发现接口透传 `context_window`/`is_free`/`supports_vision`，不推断；共享 `model_catalog.py` |
+| `2026-12-03-backend-provider-model-capability` | 🔶 实施中 | P0+P1 23/66（P2-P5 未实施） | 协议优先适配器分型（api_protocol + 15 协议注册表）+ 全模态参数契约（capabilities.parameters + strict 协商 + PCM→WAV）+ 协议探测（仅四种 LLM 协议、零计费、只读）；设计经 fresh-eyes 审查（5 blocking 已修，B 级追溯）；运行时仍按 adapter_type，P3 接协议解析；不单独归档 |
 
 > **前端真实后端验收缺口（2026-11-25 归档 4 变更）**：上述四项均由前端在 `shortplayweb` 真实后端验收（隔离 Django + 临时 sqlite）中发现并按「后端改动落后端 openspec」立项；后端实施后以全量 max 审查再加固（只读预检/属主降级/凭据运行期兜底/clone 校验/渲染器业务码/PATCH 合并等 20 项）。归档后 `validate --all --strict` **78/78 全绿**；回归 `apps.creation` **1557 OK**、`apps.ai_gateway` **185 OK**、`apps.billing` **68 OK**（合计 1810）。剩余前端职责：credentials 5.2 隔离验收脚本复跑、billing 5.3 curl 契约核对与前端变更 7.1/7.3 回写。
 
@@ -465,9 +472,9 @@
 
 **待审查关键取舍**：① 本地采用单 worker 数据库队列，而非强制 Redis；② 本地默认显式本机身份，不公网匿名开放；③ 项目导入默认创建新短剧，不覆盖已有作品；④ 显式 redo 默认保留 IMAGE+AUDIO 旧行为，新增类型选择与预检；⑤ 本轮不含文本生成后的全自动差异优化。
 
-### 进度核查基线（2026-11-28 更新）
+### 进度核查基线（2026-12-06 更新）
 
-- agent-maturity 主计划 **261/317（约 82%）**，明细勾选已对齐归档交付（3.1 全组 12、3.2.1-3.2.8 与 3.2.12、3.3 全组 11、3.4.1-3.4.5、3.5.1/3.5.2/3.5.3 全组、P2 验收标准 6 功能项）；未勾 56 = Phase 4（22）+ Phase 5（7）+ 结果指标类（含 📈 待真实环境统计）+ 企业扩展期明细（3.2.10/3.2.11 压测、3.4.6/3.4.7 指标、专用适配器等）；已归档变更 **55 个**（archive/ 目录，2026-11-25 +4：agentconfig-assistant-models-wiring、user-credentials-consumption-gaps、billing-error-contract-alignment、play-member-reaccept-unique；2026-11-28 +1：assistant-compact-write-permission）。2026-11-24 起的验收缺口/修复变更属 Phase 3 单之外的独立修复主线，不计入 317 分母；`validate --all --strict` **80/80 全绿**。
+- agent-maturity 主计划 **261/317（约 82%）**，明细勾选已对齐归档交付（3.1 全组 12、3.2.1-3.2.8 与 3.2.12、3.3 全组 11、3.4.1-3.4.5、3.5.1/3.5.2/3.5.3 全组、P2 验收标准 6 功能项）；未勾 56 = Phase 4（22）+ Phase 5（7）+ 结果指标类（含 📈 待真实环境统计）+ 企业扩展期明细（3.2.10/3.2.11 压测、3.4.6/3.4.7 指标、专用适配器等）；已归档变更 **60 个**（archive/ 目录，2026-12-03 +1：creator-mvp-flow；2026-12-06 +4：harness-tool-manifest、harness-policy-approvals、harness-event-journal、assistant-change-set）。2026-11-24 起的验收缺口/修复变更与 2026-11-29 起 harness 主线均属 Phase 3 单之外的独立主线，不计入 317 分母；`validate --all --strict` **97/97 全绿**（2026-12-06 归档后核对）。
 - **2026-11-25 前端真实后端验收缺口归档（4 变更）**：`agentconfig-assistant-models-wiring` 4/4（`assistant_models` 三档读写/PATCH 按档合并/可用性校验）、`user-credentials-consumption-gaps` 15/16（属主绑定+运行期校验/重复凭证 400/platform 403/配方模型可用性/clone 校验/稳定排序；仅前端 5.2 验收脚本未跑）、`billing-error-contract-alignment` 14/15（402→4001/4029/needed·balance/start 只读预检/service_fee_per_call/中文 adjust；仅前端 5.3 curl 契约核对未跑）、`play-member-reaccept-unique` 7/7（移除成员重新受邀 500 修复，update_or_create 就地激活）。全量 max 审查修复 20 项（只读预检、属主降级 409、凭证运行期兜底、clone 校验、渲染器无 detail 业务码、PATCH 合并、错误文案等）；回归 apps.creation **1557 OK** + apps.ai_gateway **185 OK** + apps.billing **68 OK**（合计 1810），Django check 与 `git diff --check` 干净。**后端待实施已清零**：`2026-11-25-backend-assistant-compact-write-permission` 7/8 已实施归档（仅 3.2 前端 smoke 复核待前端 agent；权限守卫 403 先于 409，新增 4 用例 + 既有 compact API 用例补属主成员行，回归 162 全绿）；前端职责：`frontend-assistant-harness-consumption` 5.1 复跑、credentials 5.2、billing 5.3。
 - **工作台扩展六能力（2026-11-24，`2026-11-23-backend-novel-film-workbench` 35/35 归档）**：小说工作区/改编/排版/画布/导演台 2D/多轨剪辑；迁移 0025-0030；81 新用例，全量 apps.creation 1512 OK；spec 新建 6 capability（creation/novel-workspace、creation/novel-adaptation、production/script-layout、production/canvas-board、production/director-stage、production/timeline-editing）+16 requirements；`validate --all --strict` **77/77 全绿**（同轮补齐 17 处 Purpose 占位——6 个新 capability 由归档生成 + 11 处历史归档遗留）；前端 26 任务（shortplayweb `frontend-creative-workbench-expansion`）待前端 agent。
 - **3.5.3 资产侧收尾（2026-11-22，`2026-11-22-backend-asset-generation-optimization` 12/12 实施完成并归档）**：低分辨率预览生成/资产版本对比/智能批量生成（对应 3.5.3.5-3.5.3.8）；spec production/asset-generation +2、asset-versions 新建 +1；27 新用例；无新迁移（纯编排层与既有表消费）；预览成本<10%、批量降本 20%+ 生产统计留真实环境。**三组提前实施全部完成**（成本优化 → 信任分级 → 资产侧）。同轮顺手修复 realtime-events 既有缺陷：SQLiteStreams 事件 ID 无零填充致序号进位后字典序错位（"X-9">"X-10"），`_format_id` 定宽 6 位修复（字典序==数值序，`_parse_id` int() 解析向后兼容存量行）。
