@@ -437,8 +437,10 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 ## 5. AI 配置 `/api/`
 
 ### 供应商 `/api/ai-providers/`（按 `visibility` 分流）
-字段：`id, name, provider_type, adapter_type, api_protocol, base_url, api_key_encrypted, visibility, created_by, is_active, priority, rate_limit, timeout_seconds, retry_count, models[], created_at`
-- `api_protocol`（可空）：默认线协议，如 `openai_chat` / `anthropic_messages` / `gemini_generate`；空表示按旧 `adapter_type` 别名解析。写入时须属于支持协议且与 `provider_type` 同能力族，否则 `400`（`detail` 前缀 `protocol_capability_mismatch:`）。
+字段：`id, name, provider_type, adapter_type, api_protocol, protocol_config, base_url, api_key_encrypted, visibility, created_by, is_active, priority, rate_limit, timeout_seconds, retry_count, models[], created_at`
+- `api_protocol`（可空）：默认线协议，如 `openai_chat` / `openai_responses` / `anthropic_messages` / `gemini_generate` / `openai_images` / `openai_audio_speech` / `openai_videos` 等；空表示按旧 `adapter_type` 别名解析。写入时须属于支持协议且与 `provider_type` 同能力族，否则 `400`（`detail` 前缀 `protocol_capability_mismatch:`）。
+- `adapter_type`（兼容写）：旧厂商标识仍可写，写侧按 `PROTOCOL_ALIASES` 归一为 `api_protocol`（如 `claude`→`anthropic_messages`、`gemini`→`openai_chat`、`dall_e`→`openai_images`）；同时提交且归一结果与 `api_protocol` 不一致 → `400` `protocol_conflict:`。读侧回显归一后的协议。
+- `protocol_config`（仅 `custom_openai`）：路径覆盖对象，允许键 `models_path` / `chat_path` / `images_path` / `audio_path` / `videos_path`；值须以 `/` 开头，不得含 `://`、`..`（含百分号编码）、`?`、`#`、`\\`。用于聚合/自建 OpenAI 兼容服务的非标准路径；其他协议提交非空对象 → `400`。
 
 - **platform 行**：仅平台管理员可创建/修改/删除；普通用户可读取目录。普通用户 POST platform → `400`，`data.errors.visibility`；普通用户 PATCH/DELETE platform → `403`（对象级权限先于请求体校验，不包装成 400）。
 - **custom 行**：已认证用户可创建（`created_by` 自动为请求者），强制公网 HTTPS，不得携带 `api_key_encrypted`（Key 走用户凭证）；属主本人可读写，其他普通用户不可见，PATCH/DELETE 他人 custom → `404`。
@@ -462,9 +464,32 @@ HTTP 状态码保持真实语义（200 / 201 / 204 等）；`204` 无响应体�
 ```
 
 ### 模型 `/api/ai-models/`（仅 admin）
-字段：`id, provider, model_name, display_name, model_type, api_protocol, capabilities, cost_config, is_active, created_at`
-- `api_protocol`（可空）：模型级协议覆盖，优先于 `provider.api_protocol`；须与 `model_type` 同能力族，否则 `400`（`detail` 前缀 `protocol_capability_mismatch:`）。聚合供应商可按模型指定 `openai_chat` / `openai_images` / `openai_audio_speech` / `openai_videos`。
-  - 阶段边界：P1 已完成字段读写、发现与导入落库；运行时适配器选择仍按 provider `adapter_type`，协议优先解析在 P3 接线（本变更不单独归档）。
+字段：`id, provider, model_name, display_name, model_type, api_protocol, adapter_type（弃用兼容）, capabilities, cost_config, is_active, created_at`
+- `api_protocol`（可空）：模型级协议覆盖，优先于 `provider.api_protocol`；须与 `model_type` 同能力族，否则 `400`（`detail` 前缀 `protocol_capability_mismatch:`）。聚合供应商可按模型指定 `openai_chat` / `openai_images` / `openai_audio_speech` / `openai_videos`。运行期解析顺序：`model.api_protocol` → `provider.api_protocol` → 旧 `adapter_type` 别名 → 请求能力默认。
+- `adapter_type`（兼容写，弃用）：同供应商规则；与 `api_protocol` 冲突 → `400` `protocol_conflict:`。
+- `(provider, model_name)` 唯一：应用层 400 校验 + 数据库唯一约束兜底；重复创建返回 `400`（`non_field_errors` / `model_name` 唯一提示）。
+- `DELETE /api/ai-models/{id}/`：被 AgentConfig 引用（五个主模型 FK、五条 failover、`assistant_models` 三档）时返回 `409` `{"detail": "model_in_use: ...", "references": [{config_id, config_name, field}]}`，不删除；批量删除逐项保护（见下）。
+- `POST /api/ai-models/bulk/`：`{ "ids": [1,2], "action": "enable|disable|delete" }` → `{ action, updated, deleted, blocked }`。`enable/disable` 幂等；`delete` 对每项做引用检查，被引用项进入 `blocked`（含 `references`），未引用项删除。
+
+#### 模型参数契约 `capabilities.parameters`
+模型可在 `capabilities.parameters` 声明运行时参数契约（schema_version=1）：
+```json
+{
+  "schema_version": 1,
+  "strict": true,
+  "source": "manual",
+  "fields": {
+    "response_format": {"type": "enum", "values": ["mp3", "wav"], "default": "mp3"},
+    "speed": {"type": "number", "min": 0.25, "max": 4.0},
+    "voice_id": {"type": "enum", "values": ["alloy", "nova"], "default": "alloy"}
+  }
+}
+```
+- `strict` 必填布尔（缺失/非布尔 → 400）；`fields` 必填对象；`source` 枚举 `upstream/static/manual`，管理员 POST/PATCH 写入一律归一为 `manual`（客户端不能伪造来源）。
+- `strict=true`：运行时只下发 `fields` 声明的可协商参数；未声明参数被裁剪（`param_unsupported`）；非法值回退默认值（`param_invalid`）；必填项缺席取默认值（`param_defaulted`）；TTS 声线不在允许值内替换为默认声线（`voice_substituted`）。
+- `strict=false` 或契约缺席：保持既有调用行为（不裁剪）。
+- 参数警告写入 Asset.metadata.model_param_warnings，并随生成结果返回；`effective_params` 落 Asset.parameters。
+- TTS `response_format=pcm`：裸 PCM 自动封装为 WAV（RIFF 已存在则原样返回；默认 24kHz/单声道/16-bit，按契约 `parameters.pcm` 覆盖）。
 
 ### 配方 `/api/agent-configs/`（认证用户；平台管理员可见全量，普通用户仅自己 + 模板）
 字段：`id, name, description, llm_model, tts_model, image_model, video_model, llm_model_id, tts_model_id, image_model_id, video_model_id, llm_failover, tts_failover, image_failover, video_failover, retry_count, retry_backoff, fallback_on_limit, default_audit_mode, default_redo_granularity, consistency_mode, prompt_templates, style_params, is_template, created_by, created_at`
@@ -562,7 +587,7 @@ Provider 健康看板：
 `state` ∈ `CLOSED | OPEN | HALF_OPEN`（三态熔断器）
 
 ### GET /api/ai-gateway/adapters/
-可选适配器列表：`{ count, adapters: [ { "adapter_type": "deepseek", "label": "DeepSeek 深度求索" } ] }`
+按能力族列出线协议：`{ count, protocols: { LLM: [ { protocol, label } ], IMAGE: [...], TTS: [...], VIDEO: [...], CUSTOM: [...] } }`。厂商名不再是可选项（旧 `adapter_type` 仅作兼容别名）。
 
 ### 能力优先路由（2026-12-03 P0）
 - 候选模型按 `AIModel.model_type` 匹配请求能力（`LLM` / `CHAT` → `LLM`，其余同名），`AIProvider.provider_type` 仅作默认值/展示，不参与候选过滤；同一 provider 可承载多模态模型。
@@ -611,12 +636,83 @@ Provider 健康看板：
 - 元数据（display_name / capabilities / cost_config）优先取发现结果，缺失时用 `model_name` 与空对象兜底。
 
 ### POST /api/ai-gateway/providers/{id}/test/
-连通性测试 → `200` `{ success, latency_ms, error }`
-- 适配器未实现 / 调用失败时 `success=false` 且附 `error`。
-- LLM / 图像使用该供应商第一个启用的模型测试；没有启用模型时 `success=false`。
+连通性测试 → `200` `{ success, latency_ms, error }`（成功时另含 `model_id, model_name, model_type, api_protocol`）
+- 适配器未实现 / 调用失败时 `success=false` 且附脱敏分类 `error`（不回显上游响应体或原始异常）。
+- body 可传 `{"model_id": <id>}` 指定该供应商下的启用模型；不传时只选择 `model_type = provider.provider_type` 的第一个启用模型，没有匹配时返回 `success=false, error="no_model_for_provider_type: ..."`（不跨类型猜测）。
+- `model_id` 不属于该供应商 / 不存在 / 已下线 → `400` `{"detail": "model_not_found: ..."}`。
 - 图像 / 视频测试会产生一次真实生成费用，需传 `{"confirm_cost": true}`，否则返回 `success=false, requires_confirm=true`。
 - 视频测试传 `wait=false`，只验证任务提交、不阻塞轮询（避免挂起）。
-- body `{"mode": "tools"}`（仅 LLM）：用该供应商首个 `supports_tools` 模型做一次工具调用往返，返回附 `supports_tools`、`stop_reason`。
+- body `{"mode": "tools"}`（仅 LLM）：用该模型做一次工具调用往返，返回附 `supports_tools`、`stop_reason`。
+
+### POST /api/ai-gateway/providers/{id}/probe/
+已保存供应商协议探测（admin）→ `200` 探测结果（见下方响应形状）。
+- 使用库内 `base_url` 与平台 Key（忽略请求体 `base_url`）；无可用的平台 Key → `400` `{"detail": "no_credential: ..."}`，不发起无凭证探测。
+- body 可选 `{ "deep": true, "deep_model": "gpt-4o-mini" }`；`deep` 默认 false；`deep_model` 必须非空、≤128、仅 `A-Za-z0-9._-` 且非 `.`/`..`，否则 `400 invalid_deep_model`。
+- 只读：不修改 `api_protocol` / `protocol_config`，不创建/修改 AIModel。
+
+### POST /api/ai-gateway/providers/probe/
+未保存目标探测（admin），body `{ "base_url": "...", "api_key": "...", "visibility": "platform|custom", "deep"?: false, "deep_model"?: "..." }`。
+- `base_url` 为空/非法，或 `visibility` 非 `platform/custom` → `400 invalid_probe_target`。
+- `api_key` 仅用于本次探测：不入库、不回显、不写日志。未保存探测**不享受** `SAFE_FETCH_ALLOWED_HOSTS` 白名单豁免，始终按公网 SSRF 规则校验。
+- 响应回显请求 `visibility`（已保存探测回显 `provider.visibility`）。
+
+探测响应：
+```json
+{
+  "base_url": "https://aggregator.example/api/v1",
+  "visibility": "platform",
+  "probes": [
+    {"family": "LLM", "protocol": "openai_chat", "endpoint": "/chat/completions",
+     "status": "compatible", "http_status": 400, "evidence": "validation_error:model"},
+    {"family": "LLM", "protocol": "openai_responses", "endpoint": "/responses",
+     "status": "not_found", "http_status": 404, "evidence": "http_404"}
+  ],
+  "models": [
+    {"model_name": "gpt-4o-mini", "suggested_model_type": "LLM",
+     "suggested_protocol": "openai_chat", "model_type_source": "name_heuristic",
+     "confidence": "low", "capabilities": {}}
+  ],
+  "models_source": ["openai_catalog"],
+  "models_truncated": false,
+  "recommendation": "openai_chat",
+  "recommendation_limited": [],
+  "warnings": []
+}
+```
+- 协议范围固定四种：`openai_chat` / `openai_responses` / `anthropic_messages` / `gemini_generate`；不探测 IMAGE/TTS/VIDEO 专用端点。
+- `status` ∈ `compatible` / `auth_required` / `quota_limited` / `not_found` / `unsupported` / `error`；`evidence` 为脱敏分类标识（如 `validation_error:model`、`insufficient_quota`、`rate_limited`、`catalog:models[]`），不回显响应体。
+- 浅探测只发 `{}` 最小非法请求（POST）或目录 GET，不产生生成内容、不写 CostRecord；POST 返回 200 标 `unsupported` 并提示用 `deep=true` 确认。
+- `models_source` ∈ `openai_catalog`（`/models`）/ `v1_catalog`（`/v1/models`）/ `gemini_catalog`（`/v1beta/models`），按命中目录数组返回；`v1_catalog` 不单独证明 Anthropic。
+- `models_truncated`：任一目录存在未读下一页或达到 200 条上限为 true；恰好 200 且无下一页为 false。
+- `recommendation`：`协议A+协议B`（compatible 与 quota_limited 均可并列）/ `custom_openai`（全部不匹配但 `/models` 为 OpenAI 形状）/ `manual`；`recommendation_limited` 列出 quota_limited 协议。
+- `warnings`：`probe_no_generative_model`（Gemini 目录无 generateContent 模型）、`base_url_may_miss_version`（openai_chat 与 `/models` 均 404）。
+- `deep=true` 仅对四种 LLM 协议中 compatible 的项发 1-token 真实请求（可能产生极小额输入 token 费用）；每项追加 `usable`（实际执行时）/ `deep_status`（`usable` / `failed` / `unavailable` / `deep_skipped_auth` / `deep_skipped_quota` / `deep_skipped_incompatible`）/ `deep_model`（实际执行时）。未提供 `deep_model` 且无目录候选 → `unavailable`，不猜模型名。
+- 预算：浅探测基础请求 ≤6、每目录翻页额外 ≤3（合计 ≤15 逻辑请求）；deep 额外 ≤4；单项超时 ≤8s、总时长 ≤20s。全部经 `safe_request`（重定向逐跳校验 ≤3 跳、跳内网拒绝）。
+
+### 只读审计命令
+`python manage.py audit_model_capabilities [--provider <id>] [--json]`：只读输出类型错标、重复 `(provider, model_name)`、被引用模型、非法协议/旧别名、路径插值协议下的非法模型名；供人工处置，不改数据。
+
+### AI Gateway 错误与警告标识（通道归类）
+
+AI Gateway 管理端点沿用 `{"detail": "<标识>: ..."}` 错误通道（HTTP 400/409；不新增 `code` 字段）；运行期任务失败经 `AIGatewayError` 消息前缀表达（写入 TaskRecord.error_message / 任务失败链，不写 CostRecord）。
+
+| 标识 | 通道 | 含义 |
+|---|---|---|
+| `protocol_capability_mismatch` | 400 detail / AIGatewayError | 协议与请求能力族不匹配 |
+| `protocol_conflict` | 400 detail | `api_protocol` 与旧 `adapter_type` 归一结果冲突 |
+| `unknown_protocol` | 400 detail / AIGatewayError | 显式配置了未知协议 |
+| `invalid_model_name` | 400 detail / AIGatewayError | 路径插值协议的模型名非法（`../admin` 等），不发起请求 |
+| `model_in_use` | 409 detail + `references` | 删除被 AgentConfig 引用的模型 |
+| `selection_required` | 400 detail | 导入未显式选择模型 |
+| `no_model_for_provider_type` | test 端点 `error` 字段 | 供应商无与默认类型匹配的启用模型 |
+| `no_model_for_capability` | AIGatewayError | 候选链为空（能力优先路由） |
+| `no_credential` | 400 detail | 已保存探测无平台 Key |
+| `invalid_probe_target` | 400 detail | 探测 base_url/visibility 非法 |
+| `invalid_deep_model` | 400 detail | 探测 deep_model 非法 |
+| `param_unsupported` | 参数警告数组 | strict 契约下未声明参数被裁剪 |
+| `param_invalid` | 参数警告数组 | 参数值非法，已回退默认 |
+| `param_defaulted` | 参数警告数组 | 必填参数缺席，已取默认值 |
+| `voice_substituted` | 参数警告数组 | TTS 声线不在契约允许值内，已替换默认声线 |
 
 ---
 

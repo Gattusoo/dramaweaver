@@ -39,42 +39,48 @@
 
 ## 3. 生命周期（P2）
 
-- [ ] 3.1 `AIProvider` 新增 `api_protocol`、`protocol_config`（JSON，可空）、`AIModel` 新增 `api_protocol`（均可空，默认继承）；新迁移；序列化器暴露并校验协议/路径覆盖合法
-- [ ] 3.2 新迁移增加 `UniqueConstraint(provider, model_name)`；迁移前审计重复项，失败时输出清单与处理建议（不改名、不自动合并）
-- [ ] 3.3 `AIModelViewSet.destroy` 引用检查：AgentConfig 五个模型 FK、四个 failover、assistant_failover、assistant_models；被引用返回 409 `model_in_use` + `references`
-- [ ] 3.4 `POST /api/ai-models/bulk/`：`{ids, action: enable|disable|delete}`；enable/disable 幂等；delete 逐项保护并返回 `deleted/blocked`
-- [ ] 3.5 序列化器/模型层同时做 `(provider, model_name)` 应用级唯一校验，数据库约束兜底
-- [ ] 3.6 测试：唯一约束、删除被引用 409、批量启停/删除、未引用可删、disable 不影响引用
-- [ ] 3.7 `audit_model_capabilities` 管理命令：类型错标、重复名、被引用、非法协议（含旧别名无法归一的）、路径插值协议下的非法模型名；`--provider` / `--json`；只读
-- [ ] 3.8 `docs/API.md` 更新删除保护、批量端点、审计命令
+- [x] 3.1 `AIProvider` 新增 `api_protocol`、`protocol_config`（JSON，可空）、`AIModel` 新增 `api_protocol`（均可空，默认继承）；新迁移；序列化器暴露并校验协议/路径覆盖合法
+- [x] 3.2 新迁移增加 `UniqueConstraint(provider, model_name)`；迁移前审计重复项，失败时输出清单与处理建议（不改名、不自动合并）
+- [x] 3.3 `AIModelViewSet.destroy` 引用检查：AgentConfig 五个模型 FK、四个 failover、assistant_failover、assistant_models；被引用返回 409 `model_in_use` + `references`
+- [x] 3.4 `POST /api/ai-models/bulk/`：`{ids, action: enable|disable|delete}`；enable/disable 幂等；delete 逐项保护并返回 `deleted/blocked`
+- [x] 3.5 序列化器/模型层同时做 `(provider, model_name)` 应用级唯一校验，数据库约束兜底
+- [x] 3.6 测试：唯一约束、删除被引用 409、批量启停/删除、未引用可删、disable 不影响引用
+- [x] 3.7 `audit_model_capabilities` 管理命令：类型错标、重复名、被引用、非法协议（含旧别名无法归一的）、路径插值协议下的非法模型名；`--provider` / `--json`；只读
+- [x] 3.8 `docs/API.md` 更新删除保护、批量端点、审计命令
+
+> P2 实施注记（2026-12-06）：迁移 `0006_aiprovider_protocol_config_and_more` 先 `_assert_no_duplicate_models`（RuntimeError 列出重复清单）再 AddConstraint；本机 dev DB 迁移前审计无重复（4 providers / 3 models，均为 legacy `m`）。唯一约束同时触发 DRF 自动 `UniqueTogetherValidator`（400 non_field_errors）与 `AIModelSerializer.validate` 应用级检查。测试：`test_provider_model_capability.py` 22 OK（唯一/删除 409/bulk/audit/权限/协议写侧）。
 
 ## 4. 协议优先的适配器与 provider 测试（P3）
 
-- [ ] 4.1 协议注册表：`PROTOCOLS`（openai_chat / openai_responses / anthropic_messages / gemini_generate / openai_images / openai_audio_speech / openai_videos / comfyui_workflow / bfl_async / azure_speech / cosyvoice_http / edge_speech / minimax_t2a / kling_async / hailuo_async；兜底 `custom_openai`）+ `PROTOCOL_ALIASES`（旧 `adapter_type` 厂商名 → 协议；`gemini` 保持 `openai_chat`）；删除”新增厂商即新增别名”的路径；新增共用 `join_api_url(base, protocol, path)`（anthropic 去重末尾 `/v1`、gemini 去重 `/v1beta`、openai 系不自动补），适配器/发现/探测共用，Claude 适配器改用它；新增 `validate_model_name_for_path`（`^[A-Za-z0-9._-]+$`、≤128、拒绝 `.`/`..`），所有把 `model_name` 拼入 URL path 的协议接入（至少 `gemini_generate`；扫描 `kling_async`/`hailuo_async` 等）
-- [ ] 4.2 `build_adapter(provider, model=None)`：解析顺序 `model.api_protocol` → `provider.api_protocol` → 旧 `adapter_type` 别名 → 按请求能力默认；协议与请求能力不匹配抛 `protocol_capability_mismatch`
-- [ ] 4.3 `AIGateway._try_provider` 传 `model` 给 `adapter_factory`；兼容只接受单参的测试 fake（必要时适配层）
-- [ ] 4.4 `provider_test` 接受 `model_id`；未指定时只选 `model_type=provider.provider_type` 的 active 模型；响应回显 `model_id/model_name/model_type/api_protocol`；无匹配返回 `no_model_for_provider_type`
-- [ ] 4.5 新增 `OpenAIResponsesLLMAdapter`：generate（input/instructions/max_output_tokens/text.format/output_text/usage）、chat+tools（content-block ↔ function_call/function_call_output）、错误 envelope；流式可后置
-- [ ] 4.6 序列化器/视图：`api_protocol` 可写；`adapter_type` 可写但归一为 `api_protocol`（弃用提示），读取回显两者；两者冲突返回 400 `protocol_conflict`；`supported_adapters` 端点增加协议分组
-- [ ] 4.7 测试：同一 `openai_chat` 服务多个厂商零新增代码；聚合 provider 同 base_url 下 LLM/TTS/IMAGE/VIDEO 走不同协议；旧别名归一（含 gemini→openai_chat）；非法/不匹配协议报错；Responses/Videos/Gemini fake 端点；Gemini 工具 schema 含 `additionalProperties` 时清洗后仍可调用；Videos 参考图以 multipart 文件上传；非法路径模型名（`../admin` 等）抛 `invalid_model_name` 且不发请求；Videos 轮询 `status=failed`/超时抛可重试生成错误，不落资产
-- [ ] 4.8 用混合模态 fake 端点做纵向 smoke：发现 → 显式导入 → 配方引用 → 调用断言协议正确
-- [ ] 4.9 新增 `OpenAIVideosAdapter`：创建 `POST /videos` multipart/form-data（`duration→seconds` 仅契约声明且属 4/8/12、`aspect_ratio→size` 按映射表 `9:16→720x1280`/`16:9→1280x720`/`4:7→1024x1792`/`7:4→1792x1024`（契约声明 `fields.size` 时优先其枚举值；无映射不下发并记 `param_unsupported`）、`last_frame_image→input_reference` 经 SSRF 校验下载后作为文件上传，不直接传 URL）、轮询 `GET /videos/{id}`、下载 `/videos/{id}/content`（重定向逐跳校验）；异步失败/超时分类；未声明参数不猜；`seconds` 越界记 `param_invalid`；真实上游（OpenAI Videos 兼容端点）列入待验证项（owner/环境/截止）
-- [ ] 4.10 新增 `GeminiGenerateAdapter`：`POST /v1beta/models/{model}:generateContent`（contents/systemInstruction/generationConfig/functionDeclarations，`x-goog-api-key` 头）；`functionDeclarations[].parameters` 按 Gemini OpenAPI Schema 子集清洗（剥离 `$schema`/`$ref`/`additionalProperties`/`anyOf` 等，无法表达时警告降级）；解析 candidates parts/functionCall/usageMetadata/finishReason；路径去重；`{model}` 先经 `validate_model_name_for_path`，不合法抛 `invalid_model_name`；真实上游列入待验证项
+- [x] 4.1 协议注册表：`PROTOCOLS`（openai_chat / openai_responses / anthropic_messages / gemini_generate / openai_images / openai_audio_speech / openai_videos / comfyui_workflow / bfl_async / azure_speech / cosyvoice_http / edge_speech / minimax_t2a / kling_async / hailuo_async；兜底 `custom_openai`）+ `PROTOCOL_ALIASES`（旧 `adapter_type` 厂商名 → 协议；`gemini` 保持 `openai_chat`）；删除”新增厂商即新增别名”的路径；新增共用 `join_api_url(base, protocol, path)`（anthropic 去重末尾 `/v1`、gemini 去重 `/v1beta`、openai 系不自动补），适配器/发现/探测共用，Claude 适配器改用它；新增 `validate_model_name_for_path`（`^[A-Za-z0-9._-]+$`、≤128、拒绝 `.`/`..`），所有把 `model_name` 拼入 URL path 的协议接入（至少 `gemini_generate`；扫描 `kling_async`/`hailuo_async` 等）
+- [x] 4.2 `build_adapter(provider, model=None)`：解析顺序 `model.api_protocol` → `provider.api_protocol` → 旧 `adapter_type` 别名 → 按请求能力默认；协议与请求能力不匹配抛 `protocol_capability_mismatch`
+- [x] 4.3 `AIGateway._try_provider` 传 `model` 给 `adapter_factory`；兼容只接受单参的测试 fake（必要时适配层）
+- [x] 4.4 `provider_test` 接受 `model_id`；未指定时只选 `model_type=provider.provider_type` 的 active 模型；响应回显 `model_id/model_name/model_type/api_protocol`；无匹配返回 `no_model_for_provider_type`
+- [x] 4.5 新增 `OpenAIResponsesLLMAdapter`：generate（input/instructions/max_output_tokens/text.format/output_text/usage）、chat+tools（content-block ↔ function_call/function_call_output）、错误 envelope；流式可后置
+- [x] 4.6 序列化器/视图：`api_protocol` 可写；`adapter_type` 可写但归一为 `api_protocol`（弃用提示），读取回显两者；两者冲突返回 400 `protocol_conflict`；`supported_adapters` 端点增加协议分组
+- [x] 4.7 测试：同一 `openai_chat` 服务多个厂商零新增代码；聚合 provider 同 base_url 下 LLM/TTS/IMAGE/VIDEO 走不同协议；旧别名归一（含 gemini→openai_chat）；非法/不匹配协议报错；Responses/Videos/Gemini fake 端点；Gemini 工具 schema 含 `additionalProperties` 时清洗后仍可调用；Videos 参考图以 multipart 文件上传；非法路径模型名（`../admin` 等）抛 `invalid_model_name` 且不发请求；Videos 轮询 `status=failed`/超时抛可重试生成错误，不落资产
+- [x] 4.8 用混合模态 fake 端点做纵向 smoke：发现 → 显式导入 → 配方引用 → 调用断言协议正确
+- [x] 4.9 新增 `OpenAIVideosAdapter`：创建 `POST /videos` multipart/form-data（`duration→seconds` 仅契约声明且属 4/8/12、`aspect_ratio→size` 按映射表 `9:16→720x1280`/`16:9→1280x720`/`4:7→1024x1792`/`7:4→1792x1024`（契约声明 `fields.size` 时优先其枚举值；无映射不下发并记 `param_unsupported`）、`last_frame_image→input_reference` 经 SSRF 校验下载后作为文件上传，不直接传 URL）、轮询 `GET /videos/{id}`、下载 `/videos/{id}/content`（重定向逐跳校验）；异步失败/超时分类；未声明参数不猜；`seconds` 越界记 `param_invalid`；真实上游（OpenAI Videos 兼容端点）列入待验证项（owner/环境/截止）
+- [x] 4.10 新增 `GeminiGenerateAdapter`：`POST /v1beta/models/{model}:generateContent`（contents/systemInstruction/generationConfig/functionDeclarations，`x-goog-api-key` 头）；`functionDeclarations[].parameters` 按 Gemini OpenAPI Schema 子集清洗（剥离 `$schema`/`$ref`/`additionalProperties`/`anyOf` 等，无法表达时警告降级）；解析 candidates parts/functionCall/usageMetadata/finishReason；路径去重；`{model}` 先经 `validate_model_name_for_path`，不合法抛 `invalid_model_name`；真实上游列入待验证项
+
+> P3 实施注记（2026-12-06）：`PROTOCOLS` 16 项、`PROTOCOL_ALIASES` 保持既有厂商别名；`build_adapter` 对 MagicMock/非字符串协议值按未配置处理（测试 fake 兼容）。`provider_test` 修正 `resolve_runtime_protocol` 导入来源（adapters 而非 protocols）。测试：`test_protocol_adapters.py` 19 OK + `test_provider_model_capability.py::MixedModalSmokeTests`（发现 4 模型→导入 4→配方引用→四类适配器分发）。真实上游（Responses/Videos/Gemini）列入 `verification-ledger.md`（owner 仓库属主/截止 2026-12-20，未验证）。
 
 ## 5. 迁移、兼容与文档（P2/P3）
 
-- [ ] 5.1 迁移在 SQLite/local 与 shared 配置下均可应用；`makemigrations --check` 干净
-- [ ] 5.2 审计现有开发库：Agnes provider 的图像/视频模型、遗留 `m`、重复名；输出报告供人工处置
-- [ ] 5.3 兼容检查：旧 `model_names` 导入仍可用；旧错标数据运行时被跳过；无新增 CostRecord
-- [ ] 5.4 `docs/API.md`：能力优先路由、协议字段、发现/导入、test、批量、删除保护、参数契约；补全错误码索引（含通道归类），覆盖 `protocol_capability_mismatch`、`protocol_conflict`、`model_in_use`、`invalid_model_name`、`param_invalid`、`param_defaulted`、`param_unsupported`、`voice_substituted`
-- [ ] 5.5 `docs/harness/decision-log.md`：新增“能力优先路由”“协议优先适配器”决策；记录“按供应商/按厂商拆分”被拒绝的理由；参数契约而非逐模型硬编码
-- [ ] 5.6 相邻缺口登记：custom provider owner 自助发现/测试/导入（需 `resolve_api_key(request.user, provider)` 与权限扩展）另立 change
+- [x] 5.1 迁移在 SQLite/local 与 shared 配置下均可应用；`makemigrations --check` 干净
+- [x] 5.2 审计现有开发库：Agnes provider 的图像/视频模型、遗留 `m`、重复名；输出报告供人工处置
+- [x] 5.3 兼容检查：旧 `model_names` 导入仍可用；旧错标数据运行时被跳过；无新增 CostRecord
+- [x] 5.4 `docs/API.md`：能力优先路由、协议字段、发现/导入、test、批量、删除保护、参数契约；补全错误码索引（含通道归类），覆盖 `protocol_capability_mismatch`、`protocol_conflict`、`model_in_use`、`invalid_model_name`、`param_invalid`、`param_defaulted`、`param_unsupported`、`voice_substituted`
+- [x] 5.5 `docs/harness/decision-log.md`：新增“能力优先路由”“协议优先适配器”决策；记录“按供应商/按厂商拆分”被拒绝的理由；参数契约而非逐模型硬编码
+- [x] 5.6 相邻缺口登记：custom provider owner 自助发现/测试/导入（需 `resolve_api_key(request.user, provider)` 与权限扩展）另立 change
+
+> P2 实施注记（2026-12-06）：`manage.py makemigrations --check --dry-run` → No changes detected；dev SQLite 实际 `migrate` 应用 0005/0006 OK。dev DB 审计：providers=4 / models=3 / issues=3（均为 `model_in_use`，无重复名/非法协议）；本机未见 Agnes 图像/视频 provider（另一环境数据，审计命令可复用）。5.3 由既有 `test_model_discovery.py` legacy 用例 + `test_router_model_type.py` 跳过用例覆盖。5.6 已在 proposal.md「相邻缺口（不在本变更）」登记。
 
 ## 6. 测试与门禁
 
-> P0 已实施部分已完成（2026-12-03）：6.2–6.6 已验证；P1–P5 实施期间需重跑门禁，完成后勾选 6.1。
+> P0 已实施部分已完成（2026-12-03）：6.2–6.6 已验证；P1–P5 已完成，最终门禁见 8.11 验收记录（2026-12-06）。
 
-- [ ] 6.1 新增 `apps/ai_gateway/tests/test_provider_model_capability.py`：发现/导入/生命周期/provider test
+- [x] 6.1 新增 `apps/ai_gateway/tests/test_provider_model_capability.py`：发现/导入/生命周期/provider test
 - [x] 6.2 新增 `apps/ai_gateway/tests/test_router_model_type.py`：能力路由/无回退/错误事件
 - [x] 6.3 回归：routing、agent-config、provider-management、credentials、assistant 相关套件（P0 阶段）
 - [x] 6.4 `quality_gate.py --change 2026-12-03-backend-provider-model-capability --runtime` 0 error（P0 阶段）
@@ -91,27 +97,33 @@
 
 ## 8. 模型参数契约与运行时协商（P4，全模态）
 
-- [ ] 8.1 新增 `apps/ai_gateway/parameters.py`：schema 结构校验、字段值校验、strict 协商、警告码（param_unsupported/param_invalid/param_defaulted/voice_substituted）；纯函数，无 DB
-- [ ] 8.2 `model_catalog.py`：LLM `/models` 映射 `supported_parameters`/`architecture.*`/`context_length`/`top_provider.max_completion_tokens`；保留 metadata 变更的 context/free/vision 键，不重复解析
-- [ ] 8.3 `model_catalog.py`：OpenRouter TTS `/audio/speech/models` 实时发现（voice→voice_id、response_format、input_modalities）；404/失败回退静态；TTS 类型建议
-- [ ] 8.4 `KNOWN_MODELS` 改为按**协议**分组，为可核实的 IMAGE/VIDEO/TTS 模型补 `capabilities.parameters`；未知/自定义模型保持缺席；不按名称猜
-- [ ] 8.5 导入/AIModel 序列化：保留 `parameters`；PATCH capabilities 校验结构（schema_version=1、fields 对象、`strict` 必填布尔——缺失/非布尔 400、协议字段名）；落库 `source` 枚举 `upstream/static/manual`，管理员 POST/PATCH 归一为 `manual`（提交值不参与存储，缺失也写 `manual`）；非法 400
-- [ ] 8.6 gateway：调用前协商并回传 `_negotiation`；TTS 适配器协商模式只发声明字段；voice_id 替换逻辑
-- [ ] 8.7 TTS PCM→WAV 封装（RIFF 检测、默认 24kHz/mono/16-bit、可配置）；既有 ffprobe 校验通过
-- [ ] 8.8 创作链路：effective/warnings 落 Asset.metadata；`normalize_spec` 模型标识纳入契约摘要
-- [ ] 8.9 测试：契约映射/缺失/非法；`source` 写侧归一；协商裁剪/默认/替换；无契约兼容；PCM/WAV；指纹；fake OpenRouter TTS 纵向 smoke
-- [ ] 8.10 docs/API.md：parameters 结构、strict 语义、警告码、PCM 行为、真实环境待验项
-- [ ] 8.11 门禁：quality_gate --runtime、openspec validate --all --strict、全量测试；未真实验证项登记 owner/环境/截止
+- [x] 8.1 新增 `apps/ai_gateway/parameters.py`：schema 结构校验、字段值校验、strict 协商、警告码（param_unsupported/param_invalid/param_defaulted/voice_substituted）；纯函数，无 DB
+- [x] 8.2 `model_catalog.py`：LLM `/models` 映射 `supported_parameters`/`architecture.*`/`context_length`/`top_provider.max_completion_tokens`；保留 metadata 变更的 context/free/vision 键，不重复解析
+- [x] 8.3 `model_catalog.py`：OpenRouter TTS `/audio/speech/models` 实时发现（voice→voice_id、response_format、input_modalities）；404/失败回退静态；TTS 类型建议
+- [x] 8.4 `KNOWN_MODELS` 改为按**协议**分组，为可核实的 IMAGE/VIDEO/TTS 模型补 `capabilities.parameters`；未知/自定义模型保持缺席；不按名称猜
+- [x] 8.5 导入/AIModel 序列化：保留 `parameters`；PATCH capabilities 校验结构（schema_version=1、fields 对象、`strict` 必填布尔——缺失/非布尔 400、协议字段名）；落库 `source` 枚举 `upstream/static/manual`，管理员 POST/PATCH 归一为 `manual`（提交值不参与存储，缺失也写 `manual`）；非法 400
+- [x] 8.6 gateway：调用前协商并回传 `_negotiation`；TTS 适配器协商模式只发声明字段；voice_id 替换逻辑
+- [x] 8.7 TTS PCM→WAV 封装（RIFF 检测、默认 24kHz/mono/16-bit、可配置）；既有 ffprobe 校验通过
+- [x] 8.8 创作链路：effective/warnings 落 Asset.metadata；`normalize_spec` 模型标识纳入契约摘要
+- [x] 8.9 测试：契约映射/缺失/非法；`source` 写侧归一；协商裁剪/默认/替换；无契约兼容；PCM/WAV；指纹；fake OpenRouter TTS 纵向 smoke
+- [x] 8.10 docs/API.md：parameters 结构、strict 语义、警告码、PCM 行为、真实环境待验项
+- [x] 8.11 门禁：quality_gate --runtime、openspec validate --all --strict、全量测试；未真实验证项登记 owner/环境/截止
+
+> 验收记录（2026-12-06）：`quality_gate.py --change 2026-12-03-backend-provider-model-capability --runtime --require-complete` → 0 error / 8 warning（逐条确认：SPEC-004 为 metadata → capability 归档顺序已在 proposal 记录；PERM-001 `AIModelViewSet.bulk` 经 fresh-eyes CONFIRMED，类级 IsAdminOnly + 负向测试；其余 5 条为 assistant/play 既有 action，与本变更无关）；RUNTIME-004 ratchet：25 个改动文件 0 新增、87 条存量按 D-023 不阻塞（本次同时把 gate 修正为 HEAD 基线逐文件比较）；`openspec validate --all --strict` 97 passed；`manage.py check` / `makemigrations --check --dry-run` 通过；全量 `DEPLOYMENT_MODE=shared manage.py test apps` → Ran 2234 tests, OK（exit 0，单进程 1459.6s）。真实上游 5 项未验证已登记 `docs/harness/verification-ledger.md`（owner 仓库属主，截止 2026-12-20）。
+
+> P4 实施注记（2026-12-06）：`parameters.py` 纯函数（`validate_parameters_schema`/`contract_of`/`contract_digest`/`negotiate_params`）；strict 模式对未知非内部参数一并裁剪（原实现只裁剪可协商白名单，已修正）。gateway `_invoke` 将 `strict` 标记以 `_negotiation` 传给 TTS 适配器（不进 `effective_params`）。测试：`test_model_parameters.py` 26 OK。PCM→WAV 仅 `wave` 模块验证，ffprobe 真实校验登记为模拟验证（ledger）。
 
 ## 9. 协议探测与可用模型推荐（P5）
 
-- [ ] 9.1 新增 `apps/ai_gateway/probe.py`：固定四种 LLM 协议探测（`/chat/completions`、`/responses`、`/v1/messages`、`/v1beta/models`）+ 三个目录（`/models`、`/v1/models`、`/v1beta/models`）；复用 4.1 的 `join_api_url`；按协议携带认证头（`Authorization: Bearer` / `x-api-key`+`anthropic-version` / `x-goog-api-key`），目录 `/models` 带 `Authorization: Bearer`、`/v1/models` 带 `x-api-key`+`anthropic-version`、`/v1beta/models` 带 `x-goog-api-key`；输出 `family/protocol/endpoint/status/http_status/evidence`，状态分类 `compatible/auth_required/quota_limited/not_found/unsupported/error`；认证按 401/403 与错误结构（Gemini `API_KEY_INVALID`/`PERMISSION_DENIED`、Anthropic `authentication_error`）判定；402/429（含 `insufficient_quota`）判 `quota_limited`；`/v1/models` 不单独证明 Anthropic；不回显上游响应体；不探测 IMAGE/TTS/VIDEO 专用端点
-- [ ] 9.2 零计费浅探测：POST 协议默认发送 `{}`/最小非法请求，按特征性 400/422 判 `compatible`；Gemini 以 `GET /v1beta/models` 200 + `models[]` 判定（无 `generateContent` 时 compatible + `probe_no_generative_model` 警告）；POST 200 标 `unsupported`；`deep=true` 仅四种 LLM 且浅探测为 `compatible`，优先使用显式 `deep_model`（非空、≤128、匹配 `^[A-Za-z0-9._-]+$` 且非 `.`/`..`，不要求命中目录），否则按协议过滤模型（Gemini `supportedGenerationMethods` 含 `generateContent`；OpenAI 系排除 embedding/whisper/tts/dall-e/image/video/sora/moderation/transcribe/rerank）发 1-token（`openai_chat`/`anthropic_messages` 用 `max_tokens=1`，`openai_responses` 用 `max_output_tokens=1`，Gemini 用 `generationConfig.maxOutputTokens=1`；Gemini 目录候选先经路径安全校验，不合格跳过）；跳过状态 `deep_skipped_auth`/`deep_skipped_quota`/`deep_skipped_incompatible`；失败 `deep_status=failed`；无覆盖且无候选 `deep_status=unavailable`；浅探测不写 CostRecord；deep 为显式可选且可能产生极小额输入 token 费用
-- [ ] 9.3 端点接线：`POST /api/ai-gateway/providers/{id}/probe/`（已保存，使用库内 base_url + 平台 Key；取不到平台 Key 返回 400 `no_credential`）与 `POST /api/ai-gateway/providers/probe/`（未保存 `{base_url, api_key, visibility}`，仅 admin；可选 `{deep, deep_model}`（`deep_model` 非空、≤128、匹配 `^[A-Za-z0-9._-]+$` 且非 `.`/`..`，否则 400 `invalid_deep_model`））；未保存临时目标不享受 `SAFE_FETCH_ALLOWED_HOSTS` 豁免（`safe_request`/`safe_stream` 增 `allow_whitelist: bool = True` 参数，未保存探测传 `allow_whitelist=False`；不得靠临时对象绕过或静默命中白名单）；`base_url` 空/非法、`visibility` 非 `platform/custom` → 400 `invalid_probe_target`，`visibility` 不影响安全判定；未保存回显请求值、已保存回显 `provider.visibility`；未保存 key 只用于本次探测，不入库、不回显、不写日志；走 `safe_request`（重定向逐跳校验 ≤3 跳、跳内网拒绝），单项超时 ≤8s、浅探测基础请求数 ≤6（目录翻页每目录额外 ≤3 次，合计 ≤15）、deep 额外最多 4 次、总时长 ≤20s；普通用户 403、匿名 401
-- [ ] 9.4 探测结果合并模型目录：三个目录按 `model_name` 去重并翻页截断（`models_truncated`：任一目录有未读下一页或达 200 上限为 true；恰 200 且无下一页为 false）；`models_source` 为命中的目录数组（`openai_catalog`/`v1_catalog`/`gemini_catalog`；`v1_catalog` 仅作 Anthropic 目录，OpenAI 兼容目录走带版本段 base 的 `/models`（Bearer），不复用 `/v1/models` 作 OpenAI 证据）；Gemini 建议 LLM+`gemini_generate`（仅 `generateContent` 模型）；`/v1/models` 仅在 `anthropic_messages` 探测为 compatible 时建议 `anthropic_messages`，否则 `suggested_protocol=null`；OpenAI 兼容按名称/元数据给 `openai_chat`；生成 `recommendation` 与 `recommendation_limited`（受限协议列表，如 quota_limited）；全部不匹配时引导 `custom_openai`（`/models` 为 OpenAI 形状）或 `manual`
-- [ ] 9.5 只读保证：探测不改写 `api_protocol/protocol_config`，不创建/修改 AIProvider 与 AIModel，不覆盖已有配置；`custom_openai` 路径覆盖仍经 `protocol_config` 校验规则（`/` 开头、无 `://`、无字面或百分号编码 `..`、无 `?`/`#`/`\`）
-- [ ] 9.6 测试（`test_protocol_probe.py`）：混合端点 fake（/models + /chat/completions + /v1beta/models，/responses 未实现）；目录请求头断言（`/models` Bearer、`/v1/models` x-api-key + anthropic-version、`/v1beta/models` x-goog-api-key）；Gemini 目录 200 → compatible；401 → `auth_required`；Gemini 400 `API_KEY_INVALID` → `auth_required`；402/429 → `quota_limited` 且不误报 `unsupported`、`recommendation_limited` 含该协议；`/v1/models` 200 + `/v1/messages` 404 → anthropic 不标 compatible；base_url `/v1`、`/v1beta` 去重；分页 fake 与 `models_truncated`；四协议 404 + `/models` OpenAI 形状 → `custom_openai`，全部 404 → `manual`；`base_url_may_miss_version` 仅 chat+models 均 404 时出现；Gemini 仅 embedding → compatible + `probe_no_generative_model`；POST 200 → `unsupported` 并提示 `deep=true`；未保存探测不入库且响应/日志无 key、响应含请求 `visibility`；已保存探测回显 `provider.visibility`；未保存探测不绕过 SSRF 白名单（含"命中白名单的 base_url 走未保存探测仍被公网校验"与"命中白名单的已保存 provider 走已保存探测仍豁免"两侧用例）；`invalid_probe_target`（空/非法 base_url、非法 visibility）；已保存 custom provider 无平台 Key → 400 `no_credential`；探测后 provider/model 不变；deep 过滤（仅 embedding 目录 → `deep_status=unavailable`）、`deep_model` 覆盖目录、Responses 深探测用 `max_output_tokens`、非法 `deep_model`（`../admin`、`a/b`）→ 400 `invalid_deep_model`、`deep_skipped_auth/quota/incompatible`、Gemini 目录恶意模型名跳过；重定向逐跳校验触发时总请求数不超预算；请求数/超时上限；浅探测不产生 CostRecord；普通用户 403、匿名 401
-- [ ] 9.7 `docs/API.md`：探测端点、四种协议、URL 归一与认证头、状态语义（含 `quota_limited` 与 `recommendation_limited`）、`models_source` 数组、零计费与 deep 成本/限制、`deep_model` 校验（`invalid_deep_model`）与 `visibility` 回显、安全边界；补全错误码索引（含通道归类），覆盖 `no_credential`、`invalid_probe_target`、`invalid_deep_model`；真实上游（OpenAI/Anthropic/Gemini，含 Gemini 无效 key 的 400 形态、OpenRouter 402、Videos multipart）列入待验证项（owner/环境/截止）
+- [x] 9.1 新增 `apps/ai_gateway/probe.py`：固定四种 LLM 协议探测（`/chat/completions`、`/responses`、`/v1/messages`、`/v1beta/models`）+ 三个目录（`/models`、`/v1/models`、`/v1beta/models`）；复用 4.1 的 `join_api_url`；按协议携带认证头（`Authorization: Bearer` / `x-api-key`+`anthropic-version` / `x-goog-api-key`），目录 `/models` 带 `Authorization: Bearer`、`/v1/models` 带 `x-api-key`+`anthropic-version`、`/v1beta/models` 带 `x-goog-api-key`；输出 `family/protocol/endpoint/status/http_status/evidence`，状态分类 `compatible/auth_required/quota_limited/not_found/unsupported/error`；认证按 401/403 与错误结构（Gemini `API_KEY_INVALID`/`PERMISSION_DENIED`、Anthropic `authentication_error`）判定；402/429（含 `insufficient_quota`）判 `quota_limited`；`/v1/models` 不单独证明 Anthropic；不回显上游响应体；不探测 IMAGE/TTS/VIDEO 专用端点
+- [x] 9.2 零计费浅探测：POST 协议默认发送 `{}`/最小非法请求，按特征性 400/422 判 `compatible`；Gemini 以 `GET /v1beta/models` 200 + `models[]` 判定（无 `generateContent` 时 compatible + `probe_no_generative_model` 警告）；POST 200 标 `unsupported`；`deep=true` 仅四种 LLM 且浅探测为 `compatible`，优先使用显式 `deep_model`（非空、≤128、匹配 `^[A-Za-z0-9._-]+$` 且非 `.`/`..`，不要求命中目录），否则按协议过滤模型（Gemini `supportedGenerationMethods` 含 `generateContent`；OpenAI 系排除 embedding/whisper/tts/dall-e/image/video/sora/moderation/transcribe/rerank）发 1-token（`openai_chat`/`anthropic_messages` 用 `max_tokens=1`，`openai_responses` 用 `max_output_tokens=1`，Gemini 用 `generationConfig.maxOutputTokens=1`；Gemini 目录候选先经路径安全校验，不合格跳过）；跳过状态 `deep_skipped_auth`/`deep_skipped_quota`/`deep_skipped_incompatible`；失败 `deep_status=failed`；无覆盖且无候选 `deep_status=unavailable`；浅探测不写 CostRecord；deep 为显式可选且可能产生极小额输入 token 费用
+- [x] 9.3 端点接线：`POST /api/ai-gateway/providers/{id}/probe/`（已保存，使用库内 base_url + 平台 Key；取不到平台 Key 返回 400 `no_credential`）与 `POST /api/ai-gateway/providers/probe/`（未保存 `{base_url, api_key, visibility}`，仅 admin；可选 `{deep, deep_model}`（`deep_model` 非空、≤128、匹配 `^[A-Za-z0-9._-]+$` 且非 `.`/`..`，否则 400 `invalid_deep_model`））；未保存临时目标不享受 `SAFE_FETCH_ALLOWED_HOSTS` 豁免（`safe_request`/`safe_stream` 增 `allow_whitelist: bool = True` 参数，未保存探测传 `allow_whitelist=False`；不得靠临时对象绕过或静默命中白名单）；`base_url` 空/非法、`visibility` 非 `platform/custom` → 400 `invalid_probe_target`，`visibility` 不影响安全判定；未保存回显请求值、已保存回显 `provider.visibility`；未保存 key 只用于本次探测，不入库、不回显、不写日志；走 `safe_request`（重定向逐跳校验 ≤3 跳、跳内网拒绝），单项超时 ≤8s、浅探测基础请求数 ≤6（目录翻页每目录额外 ≤3 次，合计 ≤15）、deep 额外最多 4 次、总时长 ≤20s；普通用户 403、匿名 401
+- [x] 9.4 探测结果合并模型目录：三个目录按 `model_name` 去重并翻页截断（`models_truncated`：任一目录有未读下一页或达 200 上限为 true；恰 200 且无下一页为 false）；`models_source` 为命中的目录数组（`openai_catalog`/`v1_catalog`/`gemini_catalog`；`v1_catalog` 仅作 Anthropic 目录，OpenAI 兼容目录走带版本段 base 的 `/models`（Bearer），不复用 `/v1/models` 作 OpenAI 证据）；Gemini 建议 LLM+`gemini_generate`（仅 `generateContent` 模型）；`/v1/models` 仅在 `anthropic_messages` 探测为 compatible 时建议 `anthropic_messages`，否则 `suggested_protocol=null`；OpenAI 兼容按名称/元数据给 `openai_chat`；生成 `recommendation` 与 `recommendation_limited`（受限协议列表，如 quota_limited）；全部不匹配时引导 `custom_openai`（`/models` 为 OpenAI 形状）或 `manual`
+- [x] 9.5 只读保证：探测不改写 `api_protocol/protocol_config`，不创建/修改 AIProvider 与 AIModel，不覆盖已有配置；`custom_openai` 路径覆盖仍经 `protocol_config` 校验规则（`/` 开头、无 `://`、无字面或百分号编码 `..`、无 `?`/`#`/`\`）
+- [x] 9.6 测试（`test_protocol_probe.py`）：混合端点 fake（/models + /chat/completions + /v1beta/models，/responses 未实现）；目录请求头断言（`/models` Bearer、`/v1/models` x-api-key + anthropic-version、`/v1beta/models` x-goog-api-key）；Gemini 目录 200 → compatible；401 → `auth_required`；Gemini 400 `API_KEY_INVALID` → `auth_required`；402/429 → `quota_limited` 且不误报 `unsupported`、`recommendation_limited` 含该协议；`/v1/models` 200 + `/v1/messages` 404 → anthropic 不标 compatible；base_url `/v1`、`/v1beta` 去重；分页 fake 与 `models_truncated`；四协议 404 + `/models` OpenAI 形状 → `custom_openai`，全部 404 → `manual`；`base_url_may_miss_version` 仅 chat+models 均 404 时出现；Gemini 仅 embedding → compatible + `probe_no_generative_model`；POST 200 → `unsupported` 并提示 `deep=true`；未保存探测不入库且响应/日志无 key、响应含请求 `visibility`；已保存探测回显 `provider.visibility`；未保存探测不绕过 SSRF 白名单（含"命中白名单的 base_url 走未保存探测仍被公网校验"与"命中白名单的已保存 provider 走已保存探测仍豁免"两侧用例）；`invalid_probe_target`（空/非法 base_url、非法 visibility）；已保存 custom provider 无平台 Key → 400 `no_credential`；探测后 provider/model 不变；deep 过滤（仅 embedding 目录 → `deep_status=unavailable`）、`deep_model` 覆盖目录、Responses 深探测用 `max_output_tokens`、非法 `deep_model`（`../admin`、`a/b`）→ 400 `invalid_deep_model`、`deep_skipped_auth/quota/incompatible`、Gemini 目录恶意模型名跳过；重定向逐跳校验触发时总请求数不超预算；请求数/超时上限；浅探测不产生 CostRecord；普通用户 403、匿名 401
+- [x] 9.7 `docs/API.md`：探测端点、四种协议、URL 归一与认证头、状态语义（含 `quota_limited` 与 `recommendation_limited`）、`models_source` 数组、零计费与 deep 成本/限制、`deep_model` 校验（`invalid_deep_model`）与 `visibility` 回显、安全边界；补全错误码索引（含通道归类），覆盖 `no_credential`、`invalid_probe_target`、`invalid_deep_model`；真实上游（OpenAI/Anthropic/Gemini，含 Gemini 无效 key 的 400 形态、OpenRouter 402、Videos multipart）列入待验证项（owner/环境/截止）
+
+> P5 实施注记（2026-12-06）：`probe.py` 浅探测并发 6 个工作项（3 POST + 3 GET，Gemini GET 兼任协议探测）；`_Budget` 统一 min(8s, 剩余 20s)。`http.safe_request/safe_stream` 增 `allow_whitelist: bool = True`，未保存探测传 False 且有专门两侧测试。`views.provider_probe/probe_provider` + `application/urls.py` 两条路由。测试：`test_protocol_probe.py` 28 OK（覆盖 9.6 全部场景类别）。真实上游探测登记 `verification-ledger.md`（未验证，截止 2026-12-20）。
 
 ## 依赖与协调
 

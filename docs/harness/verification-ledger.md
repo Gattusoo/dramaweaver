@@ -21,3 +21,14 @@
 | FFmpeg/ffprobe 真实编码、字幕烧录、配音裁剪、成片时长校验 | 已验证（基础合成） | `apps/creation/tests/test_ffmpeg_quality.py::ComposeSmokeTests` 4 tests OK（2026-12-02，真实 ffmpeg/ffprobe；合成素材为生成 fixtures，非真实供应商媒体；creator flow smoke 仍用 fake ffmpeg） | 本机 FFmpeg | 仓库属主 | — |
 | BGM 素材库真实文件（mood 匹配、授权元数据） | 未验证 | 测试仅断言无 BGM 时告警；未导入真实 BGM | 本机素材库 | 仓库属主 | 2026-12-15 |
 | 前端五步向导契约（步骤条、flow 轮询、错误 reason/blockers、手动补角色/选声线） | 未验证 | 前端已在 `shortplayweb` 立项 `frontend-creator-mvp-flow-consumption`（现 63/71：原 63/63 基于旧 TTS 契约，2026-12-02 追加第 12 节 8 项 TTS 可选化消费待实施；UI 已实现未提交）；本仓未写前端代码；待前端实现后真实联调 | shortplayweb | 仓库属主 | 2026-12-15 |
+
+## 2026-12-03 provider-model-capability（协议优先适配器 / 参数契约 / 协议探测）
+
+| 验证项 | 状态 | 证据 | 环境 | owner | 截止日期 |
+|---|---|---|---|---|---|
+| 真实上游 OpenAI Responses 协议（`/responses` 生成/工具调用） | 未验证 | 仅 fake `httpx.MockTransport`（`test_protocol_adapters.py`）；真实 OpenAI/兼容端点未调用 | shared 真实供应商凭证 | 仓库属主 | 2026-12-20 |
+| 真实上游 OpenAI Videos（multipart 创建、轮询、`/content` 下载） | 未验证 | 仅 fake multipart/poll（`test_protocol_adapters.py`）；真实 OpenAI Videos 兼容端点未调用 | shared 真实供应商凭证 | 仓库属主 | 2026-12-20 |
+| 真实上游 Gemini generateContent（含工具 schema 清洗后调用） | 未验证 | 仅 fake 端点（`test_protocol_adapters.py`）；真实 Gemini API 未调用 | shared 真实供应商凭证 | 仓库属主 | 2026-12-20 |
+| 协议探测真实上游（OpenAI/Anthropic/Gemini：无效 key 400 形态、OpenRouter 402、目录分页） | 未验证 | 仅 fake 端点（`test_protocol_probe.py` 28 tests）；未对真实上游探测 | shared + 真实 key（OpenAI/Anthropic/Gemini/OpenRouter） | 仓库属主 | 2026-12-20 |
+| OpenRouter TTS `/audio/speech/models` 实时发现（voice→voice_id、response_format） | 未验证 | 仅 fake 目录（`test_model_discovery.py`）；真实 OpenRouter TTS 目录未拉取 | shared 真实 OpenRouter 凭证 | 仓库属主 | 2026-12-20 |
+| PCM→WAV 封装经真实 ffprobe 校验 | 模拟验证 | `test_model_parameters.py` 用 Python `wave` 校验 RIFF/采样率；未跑 ffprobe | 本机 Python wave / 未跑 ffprobe | 仓库属主 | 2026-12-20 |

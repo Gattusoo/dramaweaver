@@ -11,6 +11,7 @@
 - 工具 shell 未激活 venv 时裸 `python` 跑 `manage.py` 会 `ImportError: Couldn't import Django`——用 `.venv/Scripts/python.exe`（Windows）或先激活。
 - 本机 `conf/env.py` 为 local 模式时（`DEPLOYMENT_MODE="local"` + `CREATION_TASK_BACKEND="local"`）：`ENABLE_BILLING_HOLD` 被强制 False、任务后端强制 local——shared 语义测试（计费闸/402/409/celery 派发）全挂。跑全量/门禁带 `DEPLOYMENT_MODE=shared`。
 - 会话开头跑 `python scripts/harness_bootstrap.py`：环境节报告 venv/Django/部署模式/命令前缀，避免把上下文花在修环境上。
+- ruff `RUF012` 对 Django `Meta.indexes/constraints` 与 `Migration.dependencies/operations` 属结构性误报；改动处用 `# noqa: RUF012` 标注，别改类属性形状。
 
 ## 测试构造（fixture）
 

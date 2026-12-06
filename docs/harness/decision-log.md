@@ -36,6 +36,8 @@
 | D-027 | 防提前宣告：终止判定外部化已具备（合取门禁），层 3 全量证据落盘补 `--run-tests` |
 | D-028 | 审查发现升格通道成文：静默通过型坑 → 机械检查（pitfalls 两级处置） |
 | D-029 | 会话交接六子项裁决：已具备（Stop hook/月度复盘/幂等）；不采纳（质量文档双源、禁用实验无基准集、高吞吐前提不成立且与 R8 冲突） |
+| D-030 | 能力优先路由：候选模型按 `model_type` 匹配，`provider_type` 只作默认/展示；拒绝按供应商/厂商拆分 |
+| D-031 | 协议优先适配器：协议为唯一分发维度，厂商名只作兼容别名；参数用契约声明而非逐模型硬编码 |
 
 ## 2026-11-29 建立经验库与首轮决策
 
@@ -198,7 +200,7 @@
 - **决策**：①新增 R8.5：上下文接近上限时禁止"匆忙收尾"——不得跳过验证、不得降级成简单方案、不得把"看起来没问题"当完成；正确动作是把状态写到 tasks.md 交接，明说"未完成，因上下文"。②补齐缺失的 lint 验证层：ruff 进 dev 依赖与 `quality_gate.py`，作为 `--runtime` 的一部分。
 - **理由**：Anthropic 观察"上下文焦虑"——agent 感觉上下文快满会匆忙结束、跳过验证、选简单方案；本仓库 R1-R10 全是"怎么验证"，没有一条管"上下文不够时怎么办"。lint 层此前从未存在（memory 曾记"ruff 不可用未跑"，quality_gate 不查），agent 每次都静默跳过这层验证——"验证手段没告诉 agent"的实例。
 - **影响**：`CLAUDE.md`（R8.5）、skill Guardrails、`pyproject.toml`（ruff dev 依赖）、`scripts/quality_gate.py`（lint 检查）。
-- **后续**：ruff 首跑存量代码会暴露大量历史告警——按 warning 处理（不阻塞归档），只要求**新增/修改文件**零新增告警（ratchet 语义，与 CROSS_APP_RULES 一致）。
+- **后续**：ruff 首跑存量代码会暴露大量历史告警——按 warning 处理（不阻塞归档），只要求**新增/修改文件**零新增告警（ratchet 语义，与 CROSS_APP_RULES 一致）。实施修正（2026-12-06）：`check_lint` 首版实际按整文件全量报错，与 ratchet 语义不符；已改为以 `git show HEAD:<path>` 为基线逐文件比对（文件 + 规则 + 源码行文本，容忍行号漂移），存量告警为 warning、仅新增为 error。
 
 ### D-024 手抄精确数字降为量级，机械核对量级
 
@@ -241,6 +243,21 @@
 - **理由**：①②⑤的机械实例均已接线且冒烟过（Stop hook 自本会话起每轮拦截）；③④属「看起来该做但会制造第二事实源/微操」类，反膨胀元原则适用；⑥的前提条件（Anthropic/OpenAI 前提均不满足）在单人仓库不成立，且与既有 R8 硬约束冲突。
 - **影响**：review 矩阵 #32、本条；零代码零新规则。
 - **后续**：无；若产出速率改变（团队扩张/多 agent 并行）重访 ⑥，前提变化即复访。
+
+### D-030 能力优先路由：按模型能力而非供应商类型路由，拒绝按供应商/厂商拆分
+
+- **决策**：候选模型按 `AIModel.model_type` 匹配请求能力（`LLM`/`CHAT` → `LLM`，其余同名）；`AIProvider.provider_type` 仅作默认值与展示，不参与候选过滤。主模型与 failover 中类型不匹配的旧数据运行期跳过并记录 `model_capability_rejected`；候选链为空抛 `no_model_for_capability`，不调用适配器、不写 `CostRecord`。
+- **理由**：聚合供应商（OpenRouter、SiliconFlow、火山 Ark 等）在同一 `base_url` 下承载多模态模型；按 `provider_type` 过滤会系统性漏掉可用的 IMAGE/TTS/VIDEO 模型。按“供应商类型”或“厂商”拆分 provider 行/适配器，会把同一连接复制成 N 份，并让每新增一个厂商就新增一条别名与适配器路径——是本次返工的根因（错误路由、配置漂移、测试矩阵爆炸）。
+- **被拒替代**：按供应商类型建独立 provider/适配器族（如 `LLMProvider`、`ImageProvider` 各一套）——连接与计费重复、跨模态切换需重配 base_url/key；按厂商拆分适配器（`new_vendor => new adapter class`）——协议相同的厂商代码 100% 重复。
+- **影响**：`apps/ai_gateway/router.py`、`apps/creation/serializers/agent.py`、`test_router_model_type.py`；`2026-12-03-backend-provider-model-capability` P0。
+- **后续**：若某厂商协议差异确实无法由协议层表达（私有签名且无 OpenAI 兼容端点），只新增专用协议适配器，不拆 provider 行。
+
+### D-031 协议优先适配器与参数契约：协议是唯一分发维度，参数不逐模型硬编码
+
+- **决策**：适配器按线协议分发（`PROTOCOLS` + `PROTOCOL_ALIASES`）；解析顺序 `model.api_protocol` → `provider.api_protocol` → 旧 `adapter_type` 别名 → 请求能力默认；厂商名（openai/deepseek/claude/dall_e/...）只作兼容别名，不新增“新增厂商即新增别名/适配器”的路径。模型参数用 `AIModel.capabilities.parameters`（schema_version=1，`strict` 必填）声明，运行时 `negotiate_params` 做裁剪、默认值回填与结构化警告；未知/自定义模型保持无契约（不按名称猜参数）。
+- **理由**：同一 `openai_chat` 协议可服务多个厂商（零新增代码）；协议注册表让新增厂商退化为配置数据，而非代码分支。逐模型硬编码参数（每接入一个模型就改适配器默认值/白名单）不可维护、与上游元数据形成第二事实源且无法审计；契约声明可被序列化校验、测试和发现映射共同复用。
+- **影响**：`apps/ai_gateway/protocols.py`、`adapters.py`、`parameters.py`、`model_catalog.py`、`gateway.py`；`2026-12-03-backend-provider-model-capability` P3/P4。
+- **后续**：无契约模型行为保持不变；若上游无法提供可核实的参数元数据，保持缺席而非猜测。
 
 ---
 
@@ -307,3 +324,4 @@
 - **v0.6（2026-12-02）**：用户拍板 TTS 可选；新增 D-020（`tts_enabled` 开关、缺省开、缺声线/模型不阻塞、静音合成），取代 D-019 的“必需”结论。
 - **v0.7（2026-12-05）**：新增 D-021（fresh-eyes spec 审查流程固化到 `docs/engineering/spec-review-process.md` 与 SPEC-005 提示）。
 - **v0.8（2026-12-06）**：新增 D-022（模糊需求先质询后立项，CLAUDE.md 新增 R0；同日归档 harness P0-1/P1-1/P1-2/change-set 四变更并同步主计划）。
+- **v0.9（2026-12-06）**：新增 D-030（能力优先路由，拒绝按供应商/厂商拆分）与 D-031（协议优先适配器与参数契约，拒绝逐模型硬编码）；由 `2026-12-03-backend-provider-model-capability` 实施引出。
