@@ -8,6 +8,7 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from typing import ClassVar
@@ -1554,6 +1555,211 @@ class AgnesVideoAdapter(VideoAdapter):
         raise NotImplementedError  # 由 _poll 内联实现
 
 
+class CogVideoXVideoAdapter(VideoAdapter):
+    """智谱 CogVideoX（JSON 创建 + async-result 轮询 + 签名 URL 下载）。
+
+    上游 `POST {base}/videos/generations`（JSON：model/prompt/image_url/
+    size/duration）返回 `{id, request_id, task_status="PROCESSING"}`；轮询
+    `GET {base}/async-result/{id}`（`PROCESSING`/`SUCCESS`/`FAIL`），成功后
+    `video_result[0].url` 为签名 mp4 地址（即时下载，不带上游 Authorization
+    头，避免把平台 Key 发给第三方存储域）。仅支持首帧：`image_url` 可为绝对
+    http(s) URL 或 Base64（原样透传）；不支持尾帧，`last_frame_image` 记
+    `param_unsupported` 警告并忽略。`duration` 仅支持 5/10 秒（≤5→5、>5→10），
+    发生映射记 `param_invalid` 警告。`aspect_ratio` 命中已知比例时映射为
+    `size`；缺失时不发送（上游按输入图/默认）。
+    """
+
+    _STATUS_MAP: ClassVar[dict[str, str]] = {
+        "PROCESSING": "processing",
+        "SUCCESS": "completed",
+        "FAIL": "failed",
+    }
+    _DEFAULT_PROMPT = "自然连贯的微运动，人物自然呼吸与眨眼，保持原有画面构图与角色风格"
+    _DURATION_STEPS: ClassVar[tuple[int, ...]] = (5, 10)
+    _ASPECT_SIZE_MAP: ClassVar[dict[str, str]] = {
+        "9:16": "1080x1920",
+        "16:9": "1920x1080",
+        "1:1": "1024x1024",
+    }
+
+    def __init__(self, provider, timeout_seconds=120, protocol=None, model=None):
+        self.provider = provider
+        self.base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
+        self.api_key = get_api_key(provider)
+        self.timeout = timeout_seconds
+        self.protocol = protocol or "cogvideox"
+        self.model = model
+        self._param_warnings = []
+
+    def _create_url(self):
+        return join_api_url(self.base_url, self.protocol, "/videos/generations")
+
+    def _poll_url(self, task_id):
+        return join_api_url(self.base_url, self.protocol, f"/async-result/{task_id}")
+
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json"}
+
+    def _warning(self, code, param, requested, effective):
+        return {"code": code, "param": param, "requested": requested,
+                "effective": effective,
+                "model": getattr(self.model, "model_name", "")}
+
+    @staticmethod
+    def _task_id(payload):
+        """取任务标识：优先 id，缺失回退 request_id；只接受 URL 安全字符。"""
+        task_id = payload.get("id") or payload.get("request_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise RuntimeError("CogVideoX 视频提交未返回任务 id")
+        task_id = task_id.strip()
+        if task_id in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", task_id):
+            raise RuntimeError(f"CogVideoX 视频任务 id 非法: {task_id!r}")
+        return task_id
+
+    @staticmethod
+    def _valid_image_input(value):
+        """image_url 可为绝对 http(s) URL、data URI 或纯 Base64。"""
+        if not isinstance(value, str) or not value.strip():
+            return False
+        text = value.strip()
+        if text.startswith(("http://", "https://")):
+            parsed = urlparse(text)
+            return bool(parsed.netloc)
+        if text.startswith("data:image/"):
+            if ";base64," not in text:
+                return False
+            text = text.split(";base64,", 1)[1]
+        elif len(text) <= 100:
+            # 纯 Base64 下限：避免把短的本地路径误判为图片数据。
+            return False
+        try:
+            base64.b64decode(text, validate=True)
+        except (ValueError, TypeError):
+            return False
+        return True
+
+    def _duration_seconds(self, parameters):
+        """duration → (发送值或 None, 警告或 None)；上游仅接受 5/10 秒。"""
+        if "duration" not in parameters or parameters.get("duration") is None:
+            return None, None
+        requested = parameters.get("duration")
+        if isinstance(requested, bool):
+            return None, self._warning("param_invalid", "duration", requested, None)
+        try:
+            value = float(requested)
+        except (TypeError, ValueError):
+            return None, self._warning("param_invalid", "duration", requested, None)
+        seconds = self._DURATION_STEPS[-1]
+        for step in self._DURATION_STEPS:
+            if value <= step:
+                seconds = step
+                break
+        if seconds != value:
+            return seconds, self._warning("param_invalid", "duration", requested, seconds)
+        return seconds, None
+
+    def _size(self, parameters):
+        aspect = parameters.get("aspect_ratio")
+        if not aspect:
+            return None
+        return self._ASPECT_SIZE_MAP.get(str(aspect).strip())
+
+    def image_to_video(self, image_url, parameters=None, *, wait=True):
+        parameters = parameters or {}
+        self._param_warnings = []
+        prompt = str(parameters.get("prompt") or "").strip() or self._DEFAULT_PROMPT
+        body = {
+            "model": parameters.get("model") or getattr(self.model, "model_name", ""),
+            "prompt": prompt,
+        }
+        if image_url:
+            image = str(image_url).strip()
+            if not self._valid_image_input(image):
+                raise ValueError(
+                    "cogvideox 需要绝对 http(s) 图片 URL 或 Base64 图片数据")
+            body["image_url"] = image
+        if parameters.get("last_frame_image"):
+            # 上游不支持尾帧：忽略而不是伪装成支持，交给调用方降级/提示。
+            self._param_warnings.append(
+                self._warning("param_unsupported", "last_frame_image", True, None))
+        seconds, warning = self._duration_seconds(parameters)
+        if seconds:
+            body["duration"] = seconds
+        if warning:
+            self._param_warnings.append(warning)
+        size = self._size(parameters)
+        if size:
+            body["size"] = size
+
+        resp = safe_post(self.provider, self._create_url(), headers=self._headers(),
+                         json=body, timeout=self.timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            raise TypeError("CogVideoX 视频提交响应格式非法")
+        task_id = self._task_id(payload)
+        return self._poll(task_id, wait, effective_seconds=seconds)
+
+    def _poll(self, task_id, wait, *, effective_seconds=None):
+        if not wait:
+            return {"url": "", "duration_seconds": 0, "task_id": task_id,
+                    "pending": True, "_param_warnings": self._param_warnings}
+        interval = float(os.environ.get("COGVIDEOX_POLL_INTERVAL", VIDEO_POLL_INTERVAL))
+        ceiling = float(os.environ.get("COGVIDEOX_POLL_CEILING", VIDEO_POLL_CEILING))
+        deadline = time.time() + ceiling
+        while True:
+            if time.time() > deadline:
+                raise TimeoutError(f"CogVideoX 视频生成超时（>{ceiling}s），task_id={task_id}")
+            poll = safe_request(self.provider, "GET", self._poll_url(task_id),
+                                headers=self._headers(), timeout=self.timeout)
+            poll.raise_for_status()
+            state = poll.json()
+            if not isinstance(state, dict):
+                raise TypeError("CogVideoX 视频轮询响应格式非法")
+            raw = str(state.get("task_status") or "").upper()
+            status = self._STATUS_MAP.get(raw, "processing")
+            if status == "completed":
+                results = state.get("video_result")
+                if isinstance(results, dict):
+                    results = [results]
+                if not isinstance(results, list):
+                    results = []
+                url = ""
+                if results and isinstance(results[0], dict):
+                    url = results[0].get("url") or ""
+                if not url:
+                    raise RuntimeError(
+                        f"CogVideoX 视频结果缺少下载地址，task_id={task_id}")
+                # 签名存储 URL 不带上游鉴权头，避免把平台 Key 发给第三方域。
+                content = safe_request(self.provider, "GET", url, timeout=self.timeout)
+                try:
+                    content.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    # 异常默认带完整签名 URL；换成不含 URL 的错误再抛。
+                    raise RuntimeError(
+                        "CogVideoX 视频下载失败（HTTP "
+                        f"{exc.response.status_code}），task_id={task_id}") from None
+                return {"url": "", "video_bytes": content.content,
+                        "duration_seconds": float(effective_seconds or 0),
+                        "task_id": task_id,
+                        "_param_warnings": self._param_warnings}
+            if status == "failed":
+                error = state.get("error") or state.get("message") or raw or "unknown"
+                if isinstance(error, dict):
+                    code = error.get("code")
+                    message = error.get("message") or str(error)
+                    error = f"{code}: {message}" if code else message
+                raise RuntimeError(f"CogVideoX 视频生成失败，task_id={task_id}: {error}")
+            time.sleep(interval)
+
+    def _submit(self, image_url, parameters):
+        raise NotImplementedError  # 由 image_to_video 内联实现
+
+    def _poll_once(self, task_id):
+        raise NotImplementedError  # 由 _poll 内联实现
+
+
 class OpenAIVideosAdapter(VideoAdapter):
     """OpenAI Videos 兼容协议（POST /videos multipart → 轮询 → 下载内容）。"""
 
@@ -1847,6 +2053,7 @@ PROTOCOL_ADAPTERS = {
     "kling_async": KlingVideoAdapter,
     "hailuo_async": HailuoVideoAdapter,
     "agnes_video": AgnesVideoAdapter,
+    "cogvideox": CogVideoXVideoAdapter,
 }
 
 # openai_compat 按请求能力选择同一线格式的适配器实现。

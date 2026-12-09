@@ -283,6 +283,24 @@ class ProviderProtocolWriteTests(APITestCase):
             self.assertIn("protocol_capability_mismatch", str(resp.data))
         self.assertFalse(AIProvider.objects.filter(name__startswith="agnes-").exists())
 
+    def test_cogvideox_provider_write_video_200(self):
+        resp = self._post(provider_type="VIDEO", api_protocol="cogvideox")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        data = _unwrap(resp)
+        self.assertEqual(data["api_protocol"], "cogvideox")
+        self.assertEqual(
+            AIProvider.objects.get(pk=data["id"]).api_protocol, "cogvideox")
+
+    def test_cogvideox_provider_write_rejects_non_video_400(self):
+        for provider_type in ("LLM", "IMAGE", "TTS"):
+            resp = self._post(name=f"cogvideox-{provider_type.lower()}",
+                              provider_type=provider_type,
+                              api_protocol="cogvideox")
+            self.assertEqual(resp.status_code, 400, (provider_type, resp.content))
+            self.assertIn("protocol_capability_mismatch", str(resp.data))
+        self.assertFalse(
+            AIProvider.objects.filter(name__startswith="cogvideox-").exists())
+
     def test_unknown_protocol_rejected_400(self):
         resp = self._post(api_protocol="not-a-protocol")
         self.assertEqual(resp.status_code, 400)
@@ -413,6 +431,25 @@ class ModelProtocolWriteTests(APITestCase):
             self.assertEqual(resp.status_code, 400, (model_type, resp.content))
             self.assertIn("protocol_capability_mismatch", str(resp.data))
         self.assertFalse(AIModel.objects.filter(model_name__startswith="agnes-").exists())
+
+    def test_cogvideox_model_write_video_200(self):
+        resp = self._post(model_name="cogvideox-flash", model_type="VIDEO",
+                          api_protocol="cogvideox")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(_unwrap(resp)["api_protocol"], "cogvideox")
+        self.assertEqual(
+            AIModel.objects.get(model_name="cogvideox-flash").api_protocol,
+            "cogvideox")
+
+    def test_cogvideox_model_write_rejects_non_video_400(self):
+        for model_type in ("LLM", "IMAGE", "TTS"):
+            resp = self._post(model_name=f"cogvideox-{model_type.lower()}",
+                              model_type=model_type,
+                              api_protocol="cogvideox")
+            self.assertEqual(resp.status_code, 400, (model_type, resp.content))
+            self.assertIn("protocol_capability_mismatch", str(resp.data))
+        self.assertFalse(
+            AIModel.objects.filter(model_name__startswith="cogvideox-").exists())
 
     def test_model_old_capability_protocol_names_normalized_on_write(self):
         resp = self._post(model_name="legacy-img", model_type="IMAGE",

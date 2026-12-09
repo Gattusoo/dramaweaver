@@ -625,7 +625,7 @@ Provider 健康看板：
 - **LLM**：OpenAI 兼容（旧 `adapter_type` 别名 openai / deepseek / qwen / sensenova / zhipu / kimi / wenxin / doubao / hunyuan / minimax / gemini / ollama / siliconflow / openrouter / groq / custom_openai，写侧均归一为 `openai_compat`）+ Claude（`anthropic_messages`）。填好 base_url + api_key 后可实时拉取模型列表。
 - **图像**：DALL·E 3 / gpt-image-1（OpenAI 兼容）、即梦 Seedream（火山 Ark）、Flux（BFL）、自定义 OpenAI 兼容图像端点；SD（ComfyUI）暂为占位。
 - **语音**：CosyVoice、Azure Speech、Edge TTS（免 Key）、OpenAI TTS、火山豆包（Ark）、MiniMax 海螺、自定义 OpenAI 兼容语音端点。
-- **视频**：可灵 Kling（JWT 鉴权，api_key 存 `access_key:secret_key`）、海螺 MiniMax（base_url 需带 `?GroupId=xxx`）、Agnes（provider 保持 `openai_compat`，视频模型需把 `api_protocol` 设为 `agnes_video`：JSON 创建，图生视频用 `mode=keyframe` + `first_frame`）。均为异步提交 + 内部轮询，同步返回结果。
+- **视频**：可灵 Kling（JWT 鉴权，api_key 存 `access_key:secret_key`）、海螺 MiniMax（base_url 需带 `?GroupId=xxx`）、Agnes（provider 保持 `openai_compat`，视频模型需把 `api_protocol` 设为 `agnes_video`：JSON 创建，图生视频用 `mode=keyframe` + `first_frame`）、CogVideoX（智谱，`api_protocol=cogvideox`，base_url 填 API 根 `https://open.bigmodel.cn/api/paas/v4`：JSON 创建 `POST /videos/generations` + `GET /async-result/{id}` 轮询；`image_url` 支持 http(s) URL 或 Base64，上游拉不到预签名 URL 时须转 Base64；`duration` 仅 5/10 秒）。均为异步提交 + 内部轮询，同步返回结果。
 
 ### GET /api/ai-gateway/providers/{id}/models/
 拉取该供应商可用模型 → `200` `{ source, models, existing, existing_models, models_truncated }`

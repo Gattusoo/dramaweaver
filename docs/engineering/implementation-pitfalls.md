@@ -44,6 +44,11 @@
 - `apply_proposal` 的 `update_fields` 不含 `payload` 时 payload 变更静默丢失——凡 payload 变更加进 update_fields。
 - `logging(__name__)` 是 TypeError；用 `logging.getLogger(__name__)`。
 
+## AI Gateway/协议
+
+- 智谱 CogVideoX：`image_url` 传商汤 OSS 24h 预签名 URL 时创建返回 200 但任务 FAIL `1210`（上游拉不到该 URL）；须先下载并转 Base64（纯 Base64 或 `data:image/...;base64,` 均可）。免费档输出带右下角「AI生成」水印，`duration` 仅 5/10 秒。
+- 视频结果签名 URL 下载不得携带上游 `Authorization`（会把平台 Key 发给第三方存储域）；下载失败的错误消息也不得包含签名 URL（临时凭证不入日志）。
+
 ## Assistant/工具
 
 - 工具内错误必须 `raise ToolError`；返回 `({"error":...}, True)` 元组无效（is_error 仍 False）。

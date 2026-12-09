@@ -181,6 +181,108 @@ SHALL NOT 用作下载地址（避免绕过 SSRF 校验）。`wait=False` 时 SH
 - **THEN** 运行期抛 `protocol_capability_mismatch` 且不发起上游请求；VIDEO 写侧返回 `200`；非 VIDEO 写侧返回 `400` 且不落库
 - **AND** `GET /api/ai-gateway/adapters/` 的 `custom` 实现列表包含 `agnes_video`
 
+### Requirement: CogVideoX 视频实现（custom 家族）
+
+`custom` 家族 SHALL 注册单能力实现 `cogvideox`：注册表条目 `family="custom"`、
+`types=("VIDEO",)`，适配器分派到 `CogVideoXVideoAdapter`；provider/model 写侧
+SHALL 接受 `api_protocol="cogvideox"`（`provider_type` / `model_type` 必须为
+`VIDEO`，其他能力写入 SHALL 返回 `400` 且不落库）；
+`GET /api/ai-gateway/adapters/` 的 `custom` 实现列表 SHALL 包含它。运行时以
+其他能力请求 SHALL 抛 `protocol_capability_mismatch` 且 SHALL NOT 发起上游请求。
+
+创建 SHALL 使用 JSON `POST {base_url}/videos/generations`（`Content-Type:
+application/json`；`base_url` 为 API 根，如 `https://open.bigmodel.cn/api/paas/v4`）。
+请求体 SHALL 含 `model`（模型标识）与 `prompt`；`prompt` 为空/缺失时 SHALL
+发送固定的非空默认微运动文案。`image_url` 为绝对 `http(s)` 图片 URL、
+`data:image/...;base64,` 数据或纯 Base64 图片数据时 SHALL 原样透传为
+`image_url`（纯 Base64 以长度 >100 字符为下限，避免与本地路径混淆；
+data URI 不受此限）；空时 SHALL 省略（纯文生视频）；相对路径/本地路径 SHALL
+在发起上游前报参数错误且 SHALL NOT 发送 POST。`parameters.duration` 为数值时 SHALL
+映射到上游支持的 5/10 秒（≤5→5、>5→10）后以整数 `duration` 发送；
+发生映射（含 0/负数）SHALL 记录 `param_invalid` 警告（`effective` 为映射值）；
+`duration` 缺失或非数值时 SHALL NOT 发送 `duration`，非数值 SHALL 记录
+`param_invalid` 警告。`parameters.last_frame_image` 非空时 SHALL NOT 发送尾帧
+（上游不支持），并 SHALL 记录 `param_unsupported` 警告。`parameters.aspect_ratio`
+为 `9:16` / `16:9` / `1:1` 时 SHALL 分别映射为 `size="1080x1920"` /
+`"1920x1080"` / `"1024x1024"`；缺失或未知比例 SHALL NOT 发送 `size`（上游按
+输入图/默认）。实现 SHALL NOT 发送 `fps` / `quality` / `with_audio`（MVP 不
+引入未验证参数，使用上游默认）。
+
+轮询 SHALL 使用创建响应的 `id`（缺失时回退 `request_id`）作为任务标识，
+`GET {base_url}/async-result/{id}`；任务标识 SHALL 为非空、仅含 URL 安全字符
+（字母/数字/点/下划线/连字符）且不是 `.` / `..` 的字符串，否则 SHALL 抛错而
+不拼接 URL。状态
+SHALL 大小写不敏感映射到共享枚举：`PROCESSING`→`processing`、
+`SUCCESS`→`completed`、`FAIL`→`failed`，未知状态 SHALL 按处理中继续轮询。
+失败 SHALL 抛错（含 `error.code` 与 `error.message`）且 SHALL NOT 下载结果。
+完成 SHALL 从 `video_result[0].url` 下载 mp4 字节，下载请求 SHALL NOT 携带
+上游 `Authorization` 头（避免把平台 Key 发给第三方签名存储域）；下载失败
+SHALL 抛错且错误消息 SHALL NOT 包含签名 URL（临时凭证不入日志）。结果 SHALL
+含 `video_bytes`、`duration_seconds`、`task_id` 与空 `url`；`duration_seconds`
+SHALL 取本次发送的有效 `duration`（未发送时为 0）。`video_result` 缺失、
+非列表/对象或 `url` 为空时 SHALL 抛错。`wait=False` 时 SHALL 只提交并立即
+返回 `pending=true` + `task_id`，不轮询、不下载。上游非 2xx（含创建 429）
+或轮询超时 SHALL 抛错；适配器 SHALL NOT 自行重试或重新提交（VIDEO 非幂等），
+失败路径 SHALL NOT 下载结果。
+
+#### Scenario: 图生视频创建、轮询与下载
+
+- **WHEN** 以 `api_protocol="cogvideox"` 的 VIDEO 模型提交 `image_url`、非空 `prompt`、`duration=4`、`aspect_ratio="9:16"`
+- **THEN** 上游收到 `POST {base_url}/videos/generations` 的 JSON 请求体，含 `model`、`prompt`、`image_url=<image_url>`、`duration=5`、`size="1080x1920"`，不含 `fps` / `quality` / `with_audio` / 尾帧字段
+- **AND** 轮询 SHALL 请求 `GET {base_url}/async-result/{id}`，`PROCESSING` 后到 `SUCCESS` 时从 `video_result[0].url` 下载 mp4 字节并返回 `video_bytes`、`duration_seconds=5`、`task_id` 与空 `url`
+- **AND** 下载请求不带 `Authorization` 头
+
+#### Scenario: Base64 图片与纯文生视频
+
+- **WHEN** 提交 `data:image/jpeg;base64,...` 或纯 Base64 图片数据
+- **THEN** 请求体 `image_url` 与提交值一致
+- **AND** 提交空 `image_url` 时请求体不含 `image_url`
+
+#### Scenario: 时长与尺寸映射
+
+- **WHEN** 提交 `duration=5` / `duration=8.7` / `duration="abc"`，或 `aspect_ratio` 缺失 / `"16:9"`
+- **THEN** 请求体 `duration` 分别为 `5` / `10`（记 `param_invalid`）/ 不发送（记 `param_invalid`）
+- **AND** `aspect_ratio` 缺失时不发送 `size`；`"16:9"` 时 `size="1920x1080"`
+
+#### Scenario: 尾帧不支持
+
+- **WHEN** 提交 `parameters.last_frame_image`
+- **THEN** 请求体不含尾帧字段
+- **AND** 结果 `_param_warnings` 含 `param_unsupported` / `last_frame_image`
+
+#### Scenario: 失败、超时与限流
+
+- **WHEN** 轮询返回 `FAIL`（含 `error.code` / `error.message`）、轮询超时，或创建返回 429
+- **THEN** `FAIL` 抛错且信息含错误码、不下载结果；超时抛错且不下载；创建非 2xx 抛错且不轮询、不重试
+
+#### Scenario: 下载失败脱敏
+
+- **WHEN** 结果签名 URL 下载返回非 2xx
+- **THEN** 抛错且错误消息包含 HTTP 状态码
+- **AND** 错误消息不含签名 URL（临时凭证不入日志）
+
+#### Scenario: wait=False 与任务标识边界
+
+- **WHEN** 以 `wait=False` 调用，或创建响应仅含 `request_id` / `id` 含路径分隔符
+- **THEN** `wait=False` 返回 `pending=true` + `task_id` 且不轮询；仅 `request_id` 时以其作为轮询 id；`id` 含 `/` 时抛错且不发起轮询
+
+#### Scenario: 图片输入边界
+
+- **WHEN** 提交相对路径/本地路径作为 `image_url`
+- **THEN** SHALL 在发起上游前抛参数错误且不发送 POST
+
+#### Scenario: 空 prompt 默认文案
+
+- **WHEN** 提交空字符串/空白 `prompt`（或缺失）
+- **THEN** 请求体 `prompt` 为非空的固定默认微运动文案
+
+#### Scenario: CogVideoX 写侧与能力错配
+
+- **WHEN** 以 `VIDEO` 写入 provider/model 的 `api_protocol="cogvideox"`，或以 `model_type` / `provider_type` 为 LLM/IMAGE/TTS 写入
+- **THEN** VIDEO 写侧返回 `200`/`201` 并落库；非 VIDEO 写侧返回 `400` 且不落库
+- **AND** `GET /api/ai-gateway/adapters/` 的 `custom` 实现列表包含 `cogvideox`
+- **AND** 运行期以其他能力请求抛 `protocol_capability_mismatch` 且不发起上游请求
+
 ### Requirement: 路径覆盖的状态不变量
 
 `AIProvider.protocol_config` SHALL 仅在生效协议为 `openai_compat` 时非空。

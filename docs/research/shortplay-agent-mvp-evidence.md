@@ -48,6 +48,7 @@
 | Windows run_local_worker 独立进程、中断与恢复 | 独立进程部分已验证 | 2026-12-08 play 11：OUTLINE task 6 / EPISODE_SCRIPT task 7 由独立 `run_local_worker` 进程领取并执行成功；中断与恢复未验证 |
 | BGM 素材库真实文件（mood 匹配、授权元数据） | | |
 | 视频生成（Agnes 关键镜头图生视频） | 已验证（适配器整链，3 镜） | 2026-12-09 R1-B：Play 11 镜头 9/13/24 经 `agnes_video` 适配器真实出片（task_A3XA…/task_hENy…/task_M9u…，各约 250–300s，CostRecord 0）；合成 882.8s，asset #120 `i2v_shots=[9,13,24]`；详见 §6 与 verification-ledger |
+| 视频生成（智谱 CogVideoX-Flash 图生视频） | 已验证（上游直调 + 适配器整链 1 镜 + 全量 20 镜合成） | 2026-12-09：t2v 31s/1792x1024、i2v Base64 50.5s/1024x1792、`duration=10` 67s、`size=1080x1920` 均 SUCCESS；适配器整链（model 40，gateway→`CogVideoXVideoAdapter`）55.5s，1,504,351B/1024x1792/5.11s/无音轨，CostRecord #115 total 0 / `video_seconds=5`；商汤预签名 URL 作为 `image_url` 上游拉不到（1210），须转 Base64；免费档带「AI生成」水印；全量 20 镜（R1-C2）TaskRecord 94 / asset #142，`i2v_shots=7–26` 20/20，compose 1088.9s，CostRecord #116–135 total 0；详见 §6A/§6 R1-C2 与 verification-ledger |
 
 ## 5. 泛化题材单跑记录（优先级最低，可砍但须声明原因）
 
@@ -69,6 +70,8 @@
 
 > 2026-12-09 R1-C（全量竖图 + 链式）：9:16 重生成 20 张图（资产 121–140）+ 20 镜全量 i2v + 5 条链式（9→10、10→11、13→14、20→21、24→25）。compose 3081.2s，asset #141，74.7s/1080x1920/h264+aac/20.7MB，`i2v_shots=[7,8,9,10,11,12,13,14,15,16,17,18,19]`（13/20）；20–26 镜因免费档日限 20 次用尽（429，`x-daily-remaining-requests: 0`，2026-12-10 00:00 +08:00 重置）降级 Ken Burns。镜内帧差：i2v 镜 19.37/44.8%（7）、40.56/73.4%（9）、47.74/77.0%（10）、68.4/87.9%（13）；Ken Burns 镜 20/24 为 0.46/0、0/0。链式接缝 9→10 两侧与镜头 10 原图差异 20.03/23.3，接缝一致。结论：竖图 + 链式显著接近连续视频，但免费档日限使当日只能完成 13/20。
 
+> 2026-12-09 R1-C2（CogVideoX-Flash 全量 20 镜，绕开 Agnes 日限的补跑）：`.local-data/run_cogvideox_compose.py` 以 model 40 / provider 13（`cogvideox`）对镜头 7–26 全量 i2v；20 张远端图先下载并转 720x1260 JPEG Base64 data URI，`COGVIDEOX_POLL_CEILING=600`，i2v 片段独立缓存 `.local-data/i2v_cache_cogvideox/`。compose 1088.9s SUCCESS（TaskRecord 94），asset #142，74.7s/1080x1920/h264+aac/30fps/27,470,007B，`i2v_shots` 20/20（`clip_count=20`），CostRecord #116–135 共 20 条 total 0（免费档）。硬限制（真实观测）：①i2v 产物一律 1024x1792/5.108s/37fps，即便 5 次请求 effective `duration=10`（CostRecord #118/#119/#122/#129/#133）亦为 5.108s，推断图生视频时长固定 5s；`_fit_duration_filter` 对 >5.1s 镜头冻结末帧补齐——镜 9（8.72s）尾部约 3.6s 静帧（帧差 0.36/0%）、镜 20（6.52s）尾部约 1.4s 静帧；②无尾帧能力，5 条链式全部退化为普通 i2v，接缝恢复硬切：边界帧差 9→10 43.57/73.5%、10→11 44.02/78.7%、13→14 61.15/86.9%（#141 Agnes 链式同点 16.88/47.2%、5.70/12.5%、5.45/13.4%）；20→21、24→25 两处 #141 本为 Ken Burns，均硬切（44.26/81.3% vs 44.09/74.6%；84.25/87.6% vs 91.26/88.7%）；③免费档成片带右下角「AI生成」水印（3.0s/63.0s 抽帧确认，水印由上游烧录，合成后无法去除）。镜内动态（同窗口 0.4s→3.9s，270x480 灰度帧差）：镜 9 19.65/46.2%（#141 Agnes 40.05/70.2%）、镜 13 30.84/70.2%（Agnes 63.52/84.1%）、镜 24 19.36/37.2%（#141 为 Ken Burns 0/0）、镜 20 33.17/67.7%（#141 Ken Burns 0.61/0%）；全片逐秒运动曲线在 45–74s 段由 #141 的近静止（0–15）提升到 6–45。耗时/成本：20 镜 18.1min（#141 51.4min），0 元，无日限（仅约 3 并发任务上限，串行管线不受影响）。结论：覆盖率与速度显著优于 Agnes 当日受限跑，动态真实可见但幅度约为 Agnes 的 0.5–0.8；长镜冻结与全片水印是主要质量代价，链式连续性丢失。
+
 ### 6A. 免费模型能力探针（2026-12-09）
 
 | 探针 | 条件 | 结果 | 结论 |
@@ -77,8 +80,12 @@
 | 首帧→尾帧链式 | 镜头 9 首帧 → 镜头 10 图作 `last_frame`，4s | 185s，720x720 4.46s 697KB；尾帧 vs 镜头 10 原图 3.82/6.1%，vs 镜头 9 62.52/81.0%；约 3.0s 处快速 morph 并出现鬼影 | 链式可行：尾帧命中下一镜构图；但过渡是 morph，不是表演；短镜（<4s）在剪辑时长内到不了尾帧 |
 | 9:16 图像 | 模型 34，`aspect_ratio=9:16`，`response_format=url` | 19s，1024x1792，公开 OSS URL；不带 response_format 时返回 b64 字节 | 图像模型支持竖图；R1 方图是生成时 `effective_params` 为空（未吃到 9:16）；URL 为 24h SigV4 预签名（本批 2026-12-10 12:19–12:27 +08:00 过期），过期后补跑须重生成 |
 | 9:16 首帧 i2v | 用上一步竖图 URL 作首帧，4s | 202s，720x1260 h264 4.46s 655KB；画面有可见的眼部/头部动作 | 视频输出跟随竖图比例（不再是 720x720）；竖图首帧能产生更自然的表演动作，但新图构图与 R1 原图不同（同一 prompt 重新生成） |
+| CogVideoX-Flash t2v（智谱，provider 13） | 纯文生视频，prompt=夜色女子看手机 | 31s，1792x1024 h264 5.11s 37fps 1,495,117B，无音轨；右下角「AI生成」水印 | 免费档可用；默认横屏 5s；带水印 |
+| CogVideoX-Flash i2v（Base64） | 镜头 9 竖图缩至 720x1260 JPEG（52,718B → base64 70,292B），`image_url`=纯 Base64 / `data:image/jpeg;base64,...` | 50.5s / 58.7s，均 1024x1792 h264 5.11s 37fps，无音轨；构图与首帧一致，眼部/头部有动作；带「AI生成」水印 | 两种 Base64 形态均可用；输出跟随竖图比例（1024x1792） |
+| CogVideoX-Flash i2v（公网预签名 URL） | `image_url`=商汤 OSS 1024x1792 PNG 预签名 URL | 创建 200 后任务 FAIL，`error.code=1210 API 调用参数有误` | 上游拉不到该预签名 URL；本项目远端图须先转 Base64 再传 |
+| CogVideoX-Flash 并发限流 | 连续创建第 4 个任务 | 429 `error.code=1302 您的账户已达到速率限制` | 约 3 个并发任务上限；管线串行调用不受影响 |
 
-> 产物：`.local-data/probe_motion_shot9.mp4`、`.local-data/probe_chain_shot9_to_10.mp4`、`.local-data/probe_image_916*.png`、`.local-data/probe_vertical_i2v.mp4`。
+> 产物：`.local-data/probe_motion_shot9.mp4`、`.local-data/probe_chain_shot9_to_10.mp4`、`.local-data/probe_image_916*.png`、`.local-data/probe_vertical_i2v.mp4`、`.local-data/probe_cogvideox*.mp4`（含适配器整链 `probe_cogvideox_adapter_shot9.mp4`）。
 
 ## 7. MVP 期间触到的 harness 能力使用记录（处置判据证据）
 

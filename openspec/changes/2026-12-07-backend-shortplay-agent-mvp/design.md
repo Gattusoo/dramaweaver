@@ -50,8 +50,9 @@ openai_compat 生效）、未配置协议走特例。真实环境：provider 10/
   轮询 `GET /v1/videos/{id}` 的状态为 `queued` → `in_progress` → `completed`
   （不是 OpenAI 适配器假定的 `processing`）。`metadata.url` 给出结果地址，
   但仅作诊断；`GET /v1/videos/{id}/content` 直接返回 mp4 字节。
-- 免费档有速率限制：短时间重复提交会返回 429。VIDEO 属非幂等生成，网关
-  对 429/5xx/超时不重试、不重新提交；适配器直接抛错，需人工重跑（单镜头
+- 免费档有速率限制：短时间重复提交会返回 429。VIDEO 属非幂等生成，适配器
+  与网关均不对**同一节点**重试或重新提交（若配置了其他 VIDEO 候选，路由层
+  仍可能降级到下一节点并提交新任务）；适配器直接抛错，需人工重跑（单镜头
   验证时会遇到，等待配额恢复即可）。
 - 免费档视频队列会满：创建返回 503 `video_queue_full`（2026-12-09 实测三次，
   原始 JSON 请求与适配器路径一致）；同样不重试，需等队列恢复后重跑
@@ -147,6 +148,48 @@ Responses / Anthropic Messages / Gemini 接收并互转；供应商注册只给 
 目标：协议 = 线缆家族；`model_type` = 能力；同一 `openai_compat` 供应商下
 混合模态模型无需逐模型配协议。
 
+## 0F：CogVideoX 视频协议（2026-12-09 单镜头验证）
+
+问题：用户 2026-12-09 新增智谱 CogVideoX-Flash key（provider 13）。原配置
+`api_protocol=openai_compat`、`base_url` 为完整端点
+`https://open.bigmodel.cn/api/paas/v4/videos/generations`；但智谱视频 API
+不是 OpenAI Videos 兼容形态：JSON 创建 `POST {base}/videos/generations`，
+轮询 `GET {base}/async-result/{id}`，成功结果在 `video_result[0].url`
+（签名 mp4），与 `OpenAIVideosAdapter` 的 multipart `/videos` +
+`/videos/{id}` + `/content` 完全不同。
+
+真实探测（2026-12-09，provider 13 真实 key）得到契约：
+
+- 创建返回 `{id, request_id, task_status:"PROCESSING"}`；轮询状态
+  `PROCESSING` → `SUCCESS` / `FAIL`；成功含 `video_result[{url,
+  cover_image_url}]`；`url` 是签名 mp4 地址（下载不带上游 Authorization）。
+- `image_url` 支持公网 URL 或 Base64；实测商汤 OSS 24h 预签名 URL 上游拉不到
+  （创建 200、任务 FAIL `1210`），纯 Base64（无前缀）与
+  `data:image/jpeg;base64,` 均可成功；本项目远端资产须先转 Base64（一次性
+  脚本按 720x1260 JPEG 编码，base64 约 70KB）。
+- 输出跟随首帧竖图比例：1024x1792，5.11s，37fps，无音轨；右下角有
+  「AI生成」水印（免费档）。
+- `duration` 支持 5/10 秒（10s 任务约 67s）；`size` 支持 `1080x1920`
+  （t2v 实测 SUCCESS）；`fps` / `quality` / `with_audio` 未验证，本期不发送。
+- 并发约 3 个任务，第 4 个创建 429（`1302`）；管线串行调用不受影响。
+- 单镜 i2v 约 50–60s；适配器整链 55.5s，CostRecord 0，`video_seconds=5`。
+
+方案：新增 `custom` 家族单能力实现 `cogvideox`（VIDEO），适配器
+`CogVideoXVideoAdapter`；provider 13 改为 `api_protocol=cogvideox`、
+`base_url=https://open.bigmodel.cn/api/paas/v4`；新增模型 40
+`cogvideox-flash`（VIDEO）。创建 body 只从白名单构造：`model` / `prompt` /
+`image_url` / `duration` / `size`；`duration` 映射到 5/10（≤5→5、
+>5→10），映射记 `param_invalid`；`last_frame_image` 不支持（记
+`param_unsupported`，链式实验该模型无尾帧过渡）；`aspect_ratio`
+9:16/16:9/1:1 → `size`；其余不发送。轮询 id 取 `id` / `request_id` 并校验；
+`SUCCESS` 从 `video_result[0].url` 下载（不带 Authorization，避免把平台 Key
+发给签名存储域）；`duration_seconds` 取本次有效时长；`wait=False` 只提交。
+
+对 3.4c 的影响：CogVideoX 无尾帧能力，5 条链式镜（9→10、10→11、13→14、
+20→21、24→25）退化为普通 i2v；免费档成片带右下角水印，评分时计入画面观感。
+远端竖图 URL 须转 Base64 传入（一次性跑片脚本处理），不能直接把预签名
+URL 交给上游。
+
 ## 方案
 
 - **注册表**：`PROTOCOLS` 五族，每族声明 `family`、`label`、`types`、
@@ -191,12 +234,15 @@ Responses / Anthropic Messages / Gemini 接收并互转；供应商注册只给 
 | 空 prompt 默认与 `duration` 裁剪/缺失 | 空 prompt 与时长裁剪/参数边界 | `AgnesVideoAdapterTests::test_empty_prompt_default_and_duration_clamp` / `test_duration_missing_or_non_numeric` |
 | image_url 与任务 id 边界 | 参数与任务标识边界 | `AgnesVideoAdapterTests::test_invalid_image_url_rejected_before_upstream` / `test_task_id_fallback_and_unsafe_id` |
 | 失败、429、超时、wait=False | 失败与未知状态/wait=False 仅提交 | `AgnesVideoAdapterTests::test_create_http_error_no_retry` / `test_create_429_no_retry` / `test_poll_429_no_resubmit` / `test_poll_timeout` / `test_wait_false_submit_only` |
+| `cogvideox` 注册/写侧/families 展示 | CogVideoX 写侧与能力错配 | `ProtocolRegistryTests::test_protocols_and_aliases`（注册表包含）；`test_cogvideox_protocol_dispatches_custom_video_adapter`（分派）；`ProviderProtocolWriteTests::test_cogvideox_provider_write_video_200` / `test_cogvideox_provider_write_rejects_non_video_400`；`ModelProtocolWriteTests::test_cogvideox_model_write_video_200` / `test_cogvideox_model_write_rejects_non_video_400`；`SupportedAdaptersEndpointTests`（custom 列表含 `cogvideox`）；`test_custom_implementations_reject_other_capabilities`（运行时零上游） |
+| CogVideoX JSON 创建白名单（model/prompt/image_url/duration/size；禁止 fps/quality/with_audio/尾帧） | 图生视频创建、轮询与下载/Base64 与纯文生视频/时长与尺寸映射/尾帧不支持/空 prompt 默认文案 | `CogVideoXVideoAdapterTests::test_submit_poll_download_json_contract` / `test_text_mode_without_image` / `test_base64_passthrough` / `test_empty_prompt_default` / `test_last_frame_unsupported_warning` / `test_duration_mapping` / `test_size_mapping` |
+| CogVideoX 轮询/下载/失败/超时/限流/任务标识边界 | 失败、超时与限流/下载失败脱敏/wait=False 与任务标识边界/图片输入边界 | `CogVideoXVideoAdapterTests::test_poll_fail_stops_before_download` / `test_download_failure_sanitized` / `test_poll_timeout` / `test_unknown_status_keeps_polling` / `test_lowercase_processing_and_duration_seconds_zero` / `test_create_429_no_retry` / `test_wait_false_submit_only` / `test_invalid_image_rejected_before_upstream` / `test_task_id_fallback_and_unsafe_id` / `test_request_id_used_for_poll` / `test_completed_without_result_url_raises` / `test_video_result_dict_with_url_accepted` |
 | 按镜头选择器语义（缺省/null/空数组/子集/他集/重复/非法） | 选中/缺省/空数组/重复/他集/非法选择 | `test_video_shot_selection.py::VideoShotSelectionTests`（解析、类型与归属校验、`test_duplicate_ids_deduped`、他集忽略） |
 | 选择器接线：仅命中镜头调用 i2v，未命中与预览不调用 | 选中/预览/缺省 | `ComposeSelectionTests::test_selected_shots_only_call_i2v` / `test_preview_never_calls_i2v` / `test_empty_selection_no_i2v`（patch `_video_segment` 断言调用镜头集合与次数） |
 | `i2v_shots` 元数据：顺序、成功计入、降级排除、预览为空、无 video_model 为空 | 选中/缺省/降级/预览 | `ComposeSelectionTests::test_i2v_shots_order_and_metadata` / `test_failed_i2v_not_in_metadata` / `test_no_video_model_i2v_shots_empty` / `test_preview_i2v_shots_empty` |
 | 非法选择：零 VIDEO、无 VIDEO/PREVIEW 资产、Episode 字段不变（合成与预览） | 非法选择/非法选择在预览同样失败 | `ComposeSelectionTests::test_invalid_selection_no_asset_compose` / `test_invalid_selection_preview_failed`（`_video_segment` 零调用、错误含 `video_shot_ids` 与未知 ID；参考 `test_production.py` 失败断言） |
 | 选择器不改变顺序/计划时长/配音字幕/降级 | 选择器不改变顺序、时长、配音字幕与降级 | `ComposeSelectionTests::test_selection_matches_baseline_timeline`（同一 fixture 缺省 vs 子集，`metadata.timeline`、段时长、配音字幕一致；选中镜失败降级同基线） |
-| 真实上游 | — | OpenRouter `heygen-voice-1-turbo:free` 真实 TTS；ffprobe 9.0.2：wav/pcm_s16le/24kHz/mono/16bit（2026-12-07，见 ledger 35/36 行）；Agnes `agnes-video-2.5-flash` 真实 i2v（2026-12-08：keyframe 128s，720x720 5.18s，`/content` 949KB；2026-12-09 适配器路径整链 3 次成功——3.2c 镜头 9/13/24 的 `task_A3XA…` / `task_hENy…` / `task_M9u…`，各轮询约 250–300s，CostRecord 0；另有 `task_YaAF…` 默认 300s 上限超时后恢复 `_poll` 取回 844,448B/4.48s。上游产物 720x720 h264 24fps，合成裁 1080x1920） |
+| 真实上游 | — | OpenRouter `heygen-voice-1-turbo:free` 真实 TTS；ffprobe 9.0.2：wav/pcm_s16le/24kHz/mono/16bit（2026-12-07，见 ledger 35/36 行）；Agnes `agnes-video-2.5-flash` 真实 i2v（2026-12-08：keyframe 128s，720x720 5.18s，`/content` 949KB；2026-12-09 适配器路径整链 3 次成功——3.2c 镜头 9/13/24 的 `task_A3XA…` / `task_hENy…` / `task_M9u…`，各轮询约 250–300s，CostRecord 0；另有 `task_YaAF…` 默认 300s 上限超时后恢复 `_poll` 取回 844,448B/4.48s。上游产物 720x720 h264 24fps，合成裁 1080x1920）；CogVideoX-Flash 真实 i2v（2026-12-09：t2v 31s/1792x1024、Base64 i2v 50.5s/1024x1792、`duration=10` 67s、`size=1080x1920` SUCCESS；适配器整链 55.5s/1,504,351B，CostRecord #115 total 0；预签名 URL 上游拉不到 1210，须 Base64；免费档带「AI生成」水印） |
 
 ## 独立审查记录（fresh-eyes）
 
@@ -232,6 +278,12 @@ Responses / Anthropic Messages / Gemini 接收并互转；供应商注册只给 
 - 首轮结论：BLOCK。B1 delta 用 ADDED 追加，主 spec「图像动态化」仍无条件要求 video_model 非空即每镜 i2v，归档后矛盾；B2 重复 ID 去重 SHALL 无 Scenario；B3 非法选择「不创建资产 / Episode 字段不变」与预览失败无 Scenario/测试锚点；B4 「不改变音效/BGM/转场」无对比测试且既有 ComposeSmokeTests 未设置选择器。
 - 修复：delta 改为 `## MODIFIED Requirements` 的完整「图像动态化」替换（旧 Scenario 同步加选择器条件）；补重复 ID、非法选择无资产/Episode 不变、预览同样失败、baseline-vs-selection 时间轴等 Scenario 与测试锚点；要求收窄为镜头顺序/计划时长/配音字幕对齐/失败降级（音效/BGM/转场明确不在比较范围）；`i2v_shots` 顺序、作用域（compose_video/render_preview）、校验先于 no-shots/missing 检查、docs 不进入 effective 一并明确。
 - 第二轮结论：PASS（2026-12-09），无残余 Blocking；5 条非阻塞（首句字面张力、Ken Burns Scenario 选择器条件、重复场景措辞、docs 布尔/去重、video_model 为 null 或全失败时 i2v_shots 空）已按建议收口。
+
+### 0F CogVideoX 视频协议（2026-12-09）
+
+- 首轮结论：BLOCK。B1 覆盖矩阵/tasks 无 CogVideoX 行；B2 写侧 SHALL 无 Scenario/测试锚点；B3 FAIL 不下载断言无效（未证明未请求结果 URL）；B4 空 prompt 默认无 Scenario/测试。
+- 修复：design 覆盖矩阵补 3 行 + 真实上游行；tasks 补已勾选 3.1c；spec 补「CogVideoX 写侧与能力错配」「空 prompt 默认文案」「下载失败脱敏」Scenario；补 provider/model cogvideox 200/400、FAIL 带结果 URL 不下载、空 prompt 断言固定文案、纯 Base64/短 data URI、0/负数 duration、1:1/未知 aspect、小写状态、`duration_seconds=0`、任务 id 白名单（含 `.`/`..`）、`request_id` wait=True 轮询、`video_result` 形状、下载 500 脱敏、Content-Type 断言等用例；evidence 补 i2v 37fps 与产物；docs/API.md 补 CogVideoX；0D 网关表述改为「同一节点不重试，跨节点降级仍可能提交新任务」。
+- 第二轮结论：PASS（2026-12-09）。B1–B4 闭合；非阻塞项已按建议收口（纯 Base64 >100 字符下限已写入 spec、data URI 不受限；下载失败脱敏有专门用例；任务 id 拒绝 `.`/`..`；空 prompt 断言固定默认文案；`request_id` 轮询用 wait=True 断言；矩阵测试名与 Content-Type/video_result 形状补全），无残余阻塞。
 
 ## 已知非阻塞问题（本次审查记录，未在本 change 展开）
 

@@ -1,4 +1,5 @@
 """协议优先适配器测试（P3）：注册表、分发、Responses/Gemini/Videos。"""
+import base64
 import json
 import os
 from unittest.mock import patch
@@ -9,6 +10,7 @@ from django.test import SimpleTestCase
 from apps.ai_gateway.adapters import (
     AgnesVideoAdapter,
     ClaudeLLMAdapter,
+    CogVideoXVideoAdapter,
     GeminiGenerateAdapter,
     OpenAICompatImageAdapter,
     OpenAICompatLLMAdapter,
@@ -52,7 +54,7 @@ class ProtocolRegistryTests(SimpleTestCase):
             "gemini_generate", "comfyui_workflow", "bfl_async",
             "azure_speech", "cosyvoice_http",
             "edge_speech", "minimax_t2a", "kling_async",
-            "hailuo_async", "agnes_video",
+            "hailuo_async", "agnes_video", "cogvideox",
         ):
             self.assertIn(protocol, PROTOCOLS)
         # 旧按能力拆分的 OpenAI 协议名只作别名，不再进入注册表。
@@ -133,6 +135,15 @@ class ProtocolRegistryTests(SimpleTestCase):
         adapter = build_adapter(provider, model=model)
         self.assertIsInstance(adapter, AgnesVideoAdapter)
         self.assertEqual(adapter.protocol, "agnes_video")
+
+    def test_cogvideox_protocol_dispatches_custom_video_adapter(self):
+        provider = _Provider("https://open.bigmodel.cn/api/paas/v4",
+                             adapter_type="")
+        provider.provider_type = "VIDEO"
+        model = _Model("cogvideox-flash", "VIDEO", api_protocol="cogvideox")
+        adapter = build_adapter(provider, model=model)
+        self.assertIsInstance(adapter, CogVideoXVideoAdapter)
+        self.assertEqual(adapter.protocol, "cogvideox")
 
     def test_aggregator_mixed_modal_protocols(self):
         provider = _Provider("https://agg.example/v1", adapter_type="openai")
@@ -815,6 +826,409 @@ class AgnesVideoAdapterTests(SimpleTestCase):
         self.assertTrue(result["pending"])
         self.assertEqual(result["task_id"], "task_13")
         self.assertEqual(paths, ["/v1/videos"])
+
+
+class CogVideoXVideoAdapterTests(SimpleTestCase):
+    def _adapter(self, base_url="https://open.bigmodel.cn/api/paas/v4"):
+        model = _Model("cogvideox-flash", "VIDEO", "cogvideox")
+        return CogVideoXVideoAdapter(_Provider(base_url), model=model)
+
+    def test_submit_poll_download_json_contract(self):
+        seen = {"paths": [], "bodies": [], "auth": []}
+
+        def handler(request):
+            seen["paths"].append(request.url.path)
+            seen["auth"].append((request.url.host,
+                                 request.headers.get("Authorization")))
+            if request.method == "POST":
+                seen["content_type"] = request.headers.get("content-type", "")
+                seen["bodies"].append(json.loads(request.content))
+                return _json_response({"id": "task_1", "request_id": "task_1",
+                                       "task_status": "PROCESSING"})
+            if request.url.path.endswith("/async-result/task_1"):
+                return _json_response({
+                    "task_status": "SUCCESS",
+                    "video_result": [{"url": "https://storage.example/v.mp4"}],
+                })
+            return httpx.Response(200, content=b"mp4-bytes",
+                                  request=httpx.Request("GET", str(request.url)))
+
+        with _ClientPatcher(handler):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png",
+                {"prompt": "p", "duration": 4, "aspect_ratio": "9:16"})
+        body = seen["bodies"][0]
+        self.assertEqual(seen["paths"][0], "/api/paas/v4/videos/generations")
+        self.assertIn("application/json", seen["content_type"])
+        self.assertEqual(body["model"], "cogvideox-flash")
+        self.assertEqual(body["prompt"], "p")
+        self.assertEqual(body["image_url"], "https://cdn.example/shot.png")
+        self.assertEqual(body["duration"], 5)
+        self.assertEqual(body["size"], "1080x1920")
+        self.assertFalse({"fps", "quality", "with_audio", "last_frame_image"} & set(body))
+        self.assertEqual(result["video_bytes"], b"mp4-bytes")
+        self.assertEqual(result["duration_seconds"], 5.0)
+        self.assertEqual(result["task_id"], "task_1")
+        self.assertEqual(result["url"], "")
+        # 签名存储域不得收到平台 Key
+        storage_auth = [auth for host, auth in seen["auth"]
+                        if host == "storage.example"]
+        self.assertEqual(storage_auth, [None])
+
+    def test_text_mode_without_image(self):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return _json_response({"id": "task_2"})
+
+        with _ClientPatcher(handler):
+            self._adapter().image_to_video("", {"prompt": "p"}, wait=False)
+        self.assertNotIn("image_url", seen["body"])
+
+    def test_base64_passthrough(self):
+        seen = []
+        data_uri = "data:image/jpeg;base64," + "A" * 200
+        short_data_uri = "data:image/png;base64," + base64.b64encode(
+            b"tiny-image").decode()
+        raw_b64 = base64.b64encode(b"x" * 200).decode()
+
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return _json_response({"id": f"task_{len(seen)}"})
+
+        with _ClientPatcher(handler):
+            adapter = self._adapter()
+            adapter.image_to_video(data_uri, {"prompt": "p"}, wait=False)
+            adapter.image_to_video(short_data_uri, {"prompt": "p"}, wait=False)
+            adapter.image_to_video(raw_b64, {"prompt": "p"}, wait=False)
+        self.assertEqual(seen[0]["image_url"], data_uri)
+        self.assertEqual(seen[1]["image_url"], short_data_uri)
+        self.assertEqual(seen[2]["image_url"], raw_b64)
+
+    def test_empty_prompt_default(self):
+        seen = []
+
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return _json_response({"id": f"task_{len(seen)}"})
+
+        with _ClientPatcher(handler):
+            adapter = self._adapter()
+            for prompt in ("", "   "):
+                adapter.image_to_video("https://cdn.example/shot.png",
+                                       {"prompt": prompt}, wait=False)
+        for body in seen:
+            self.assertEqual(body["prompt"], CogVideoXVideoAdapter._DEFAULT_PROMPT)
+
+    def test_last_frame_unsupported_warning(self):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return _json_response({"id": "task_4"})
+
+        with _ClientPatcher(handler):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png",
+                {"prompt": "p", "last_frame_image": "https://cdn.example/end.png"},
+                wait=False)
+        self.assertFalse({"last_frame", "last_frame_image"} & set(seen["body"]))
+        warn = result["_param_warnings"][0]
+        self.assertEqual((warn["code"], warn["param"]),
+                         ("param_unsupported", "last_frame_image"))
+
+    def test_duration_mapping(self):
+        seen = []
+
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return _json_response({"id": f"task_{len(seen)}"})
+
+        with _ClientPatcher(handler):
+            adapter = self._adapter()
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p", "duration": 5},
+                wait=False)
+            self.assertEqual(seen[-1]["duration"], 5)
+            self.assertEqual(result["_param_warnings"], [])
+
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p", "duration": 8.7},
+                wait=False)
+            self.assertEqual(seen[-1]["duration"], 10)
+            self.assertEqual(result["_param_warnings"][0]["effective"], 10)
+
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p", "duration": 20},
+                wait=False)
+            self.assertEqual(seen[-1]["duration"], 10)
+
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p", "duration": "abc"},
+                wait=False)
+            self.assertNotIn("duration", seen[-1])
+            self.assertEqual(result["_param_warnings"][0]["code"], "param_invalid")
+
+            for requested in (0, -3):
+                result = adapter.image_to_video(
+                    "https://cdn.example/shot.png",
+                    {"prompt": "p", "duration": requested}, wait=False)
+                self.assertEqual(seen[-1]["duration"], 5)
+                self.assertEqual(result["_param_warnings"][0]["effective"], 5)
+
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"}, wait=False)
+            self.assertNotIn("duration", seen[-1])
+            self.assertEqual(result["_param_warnings"], [])
+
+    def test_size_mapping(self):
+        seen = []
+
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return _json_response({"id": f"task_{len(seen)}"})
+
+        with _ClientPatcher(handler):
+            adapter = self._adapter()
+            adapter.image_to_video("https://cdn.example/shot.png",
+                                   {"prompt": "p"}, wait=False)
+            self.assertNotIn("size", seen[-1])
+            adapter.image_to_video("https://cdn.example/shot.png",
+                                   {"prompt": "p", "aspect_ratio": "16:9"}, wait=False)
+            self.assertEqual(seen[-1]["size"], "1920x1080")
+            adapter.image_to_video("https://cdn.example/shot.png",
+                                   {"prompt": "p", "aspect_ratio": "1:1"}, wait=False)
+            self.assertEqual(seen[-1]["size"], "1024x1024")
+            adapter.image_to_video("https://cdn.example/shot.png",
+                                   {"prompt": "p", "aspect_ratio": "4:3"}, wait=False)
+            self.assertNotIn("size", seen[-1])
+
+    def test_poll_fail_stops_before_download(self):
+        urls = []
+
+        def handler(request):
+            urls.append(str(request.url))
+            if request.method == "POST":
+                return _json_response({"id": "task_5"})
+            return _json_response({
+                "task_status": "FAIL",
+                "video_result": [{"url": "https://storage.example/v.mp4"}],
+                "error": {"code": "1210", "message": "API 调用参数有误"},
+            })
+
+        with (
+            patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0",
+                                    "COGVIDEOX_POLL_CEILING": "5"}),
+            _ClientPatcher(handler),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertIn("1210", str(ctx.exception))
+        self.assertFalse(any("storage.example" in url for url in urls))
+
+    def test_poll_timeout(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.method == "POST":
+                return _json_response({"id": "task_6"})
+            return _json_response({"task_status": "PROCESSING"})
+
+        with (
+            patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0",
+                                    "COGVIDEOX_POLL_CEILING": "-1"}),
+            _ClientPatcher(handler),
+            self.assertRaises(TimeoutError),
+        ):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(paths, ["/api/paas/v4/videos/generations"])
+
+    def test_unknown_status_keeps_polling(self):
+        polls = []
+
+        def handler(request):
+            if request.method == "POST":
+                return _json_response({"id": "task_7"})
+            if "/async-result/" in request.url.path:
+                polls.append(request.url.path)
+                if len(polls) == 1:
+                    return _json_response({"task_status": "QUEUED"})
+                return _json_response({"task_status": "success", "video_result": [
+                    {"url": "https://storage.example/v.mp4"}]})
+            return httpx.Response(200, content=b"mp4",
+                                  request=httpx.Request("GET", str(request.url)))
+
+        with (
+            patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(len(polls), 2)
+        self.assertEqual(result["task_id"], "task_7")
+
+    def test_lowercase_processing_and_duration_seconds_zero(self):
+        polls = []
+
+        def handler(request):
+            if request.method == "POST":
+                return _json_response({"id": "task_70"})
+            if "/async-result/" in request.url.path:
+                polls.append(request.url.path)
+                if len(polls) == 1:
+                    return _json_response({"task_status": "processing"})
+                return _json_response({"task_status": "success", "video_result": [
+                    {"url": "https://storage.example/v.mp4"}]})
+            return httpx.Response(200, content=b"mp4",
+                                  request=httpx.Request("GET", str(request.url)))
+
+        with (
+            patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(len(polls), 2)
+        self.assertEqual(result["duration_seconds"], 0.0)
+
+    def test_create_429_no_retry(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"error": {"code": "1302"}}, 429)
+
+        with _ClientPatcher(handler), self.assertRaises(httpx.HTTPStatusError):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(paths, ["/api/paas/v4/videos/generations"])
+
+    def test_wait_false_submit_only(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"id": "task_8"})
+
+        with _ClientPatcher(handler):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"}, wait=False)
+        self.assertTrue(result["pending"])
+        self.assertEqual(result["task_id"], "task_8")
+        self.assertEqual(paths, ["/api/paas/v4/videos/generations"])
+
+    def test_invalid_image_rejected_before_upstream(self):
+        with patch("apps.ai_gateway.adapters.safe_post") as safe_post:
+            with self.assertRaises(ValueError):
+                self._adapter().image_to_video(
+                    "media/images/local.png", {"prompt": "p"})
+            safe_post.assert_not_called()
+
+    def test_task_id_fallback_and_unsafe_id(self):
+        with _ClientPatcher(lambda request: _json_response({"request_id": "r_1"})):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"}, wait=False)
+        self.assertEqual(result["task_id"], "r_1")
+
+        for bad in ("a/b", "a\\b", "a?b", "a#b", "a%2Fb", "", ".", ".."):
+            urls = []
+
+            def handler(request, _bad=bad):
+                urls.append(str(request.url))
+                return _json_response({"id": _bad})
+
+            with _ClientPatcher(handler), self.assertRaises(RuntimeError):
+                self._adapter().image_to_video(
+                    "https://cdn.example/shot.png", {"prompt": "p"})
+            self.assertEqual(len(urls), 1, bad)  # 只创建，未发起轮询
+
+    def test_request_id_used_for_poll(self):
+        poll_paths = []
+
+        def handler(request):
+            if request.method == "POST":
+                return _json_response({"request_id": "r_1"})
+            if "/async-result/" in request.url.path:
+                poll_paths.append(request.url.path)
+                return _json_response({"task_status": "SUCCESS", "video_result": [
+                    {"url": "https://storage.example/v.mp4"}]})
+            return httpx.Response(200, content=b"mp4",
+                                  request=httpx.Request("GET", str(request.url)))
+
+        with (
+            patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(poll_paths, ["/api/paas/v4/async-result/r_1"])
+        self.assertEqual(result["task_id"], "r_1")
+
+    def test_completed_without_result_url_raises(self):
+        payloads = (
+            {"task_status": "SUCCESS"},
+            {"task_status": "SUCCESS", "video_result": []},
+            {"task_status": "SUCCESS", "video_result": [{"url": ""}]},
+            {"task_status": "SUCCESS", "video_result": {"url": ""}},
+            {"task_status": "SUCCESS", "video_result": "oops"},
+        )
+        for payload in payloads:
+            def handler(request, _payload=payload):
+                if request.method == "POST":
+                    return _json_response({"id": "task_9"})
+                return _json_response(_payload)
+
+            with (
+                patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0"}),
+                _ClientPatcher(handler),
+                self.assertRaises(RuntimeError, msg=str(payload)),
+            ):
+                self._adapter().image_to_video(
+                    "https://cdn.example/shot.png", {"prompt": "p"})
+
+    def test_video_result_dict_with_url_accepted(self):
+        def handler(request):
+            if request.method == "POST":
+                return _json_response({"id": "task_91"})
+            if "/async-result/" in request.url.path:
+                return _json_response({"task_status": "SUCCESS", "video_result": {
+                    "url": "https://storage.example/v.mp4"}})
+            return httpx.Response(200, content=b"mp4-dict",
+                                  request=httpx.Request("GET", str(request.url)))
+
+        with (
+            patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(result["video_bytes"], b"mp4-dict")
+
+    def test_download_failure_sanitized(self):
+        def handler(request):
+            if request.method == "POST":
+                return _json_response({"id": "task_92"})
+            if "/async-result/" in request.url.path:
+                return _json_response({"task_status": "SUCCESS", "video_result": [
+                    {"url": "https://storage.example/signed?token=secret"}]})
+            return httpx.Response(500, content=b"oops",
+                                  request=httpx.Request("GET", str(request.url)))
+
+        with (
+            patch.dict(os.environ, {"COGVIDEOX_POLL_INTERVAL": "0"}),
+            _ClientPatcher(handler),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        message = str(ctx.exception)
+        self.assertIn("HTTP 500", message)
+        self.assertNotIn("storage.example", message)
+        self.assertNotIn("token=secret", message)
 
 
 class ClaudeJoinUrlTests(SimpleTestCase):

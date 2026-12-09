@@ -73,6 +73,9 @@
   - 2026-12-09：`DEPLOYMENT_MODE=shared manage.py test apps.ai_gateway` 382 tests OK；ruff 改动文件通过；model 36 已设 `api_protocol=agnes_video`
 - [x] 3.1b 真实单镜头调用（适配器路径）：model 36 `api_protocol=agnes_video`，AIGateway VIDEO 单镜头出片并记录时长/分辨率/延迟
   - 2026-12-09：适配器路径 3 次整链成功（3.2c 合成内的镜头 9/13/24：`task_A3XA375aBfSoTxGwPEgpyJ5ugq5w0tth` / `task_hENyj0y8ufjAiy0Ekg5THEHpBELFt8ud` / `task_M9uPvL3qJRDvU8JLkKUw7aNA0fm3W1o1`），各轮询约 250–300s，compose 总计 882.8s；上游产物 720x720 h264 24fps（跟随首帧方形），单镜独立留存探测 `.local-data/i2v_adapter_poll_shot7.mp4` 844,448B/4.48s（原始同模型 `.local-data/i2v_raw_seconds4.mp4` 890,970B/4.48s），合成阶段裁成 1080x1920；CostRecord #73–75 合计 0 CNY。早前默认 300s 轮询上限超时属上限问题，`AGNES_VIDEO_POLL_CEILING=900` 下完成
+- [x] 3.1c `cogvideox` 适配器实现（spec/design 0F）：`PROTOCOLS`/`PROTOCOL_ADAPTERS` 注册、JSON 白名单创建、Base64 图片输入、`duration` 5/10 映射、`size` 比例映射、`/async-result` 轮询、签名 URL 下载（不带 Authorization）、失败/超时/限流/wait=False
+  - 测试：`test_protocol_adapters.py::CogVideoXVideoAdapterTests`（创建/轮询/下载契约、纯文生视频、Base64 raw+data URI、空 prompt 默认、last_frame 不支持、duration/size 映射、FAIL 不下载、超时、未知/小写状态、429 不重试、wait=False、非法图片、任务 id 边界、结果缺 url）；写侧 `ProviderProtocolWriteTests` / `ModelProtocolWriteTests` 的 cogvideox 200/400 用例；注册/分派 `test_cogvideox_protocol_dispatches_custom_video_adapter`
+  - 2026-12-09 真实验证：provider 13 改 `api_protocol=cogvideox`、`base_url=https://open.bigmodel.cn/api/paas/v4`；model 40 `cogvideox-flash`；上游直调 t2v 31s/1792x1024、Base64 i2v 50.5s/1024x1792、`duration=10` 67s、`size=1080x1920` SUCCESS；适配器整链 55.5s，1,504,351B，CostRecord #115 total 0；预签名 URL 上游拉不到（1210），须 Base64；免费档带「AI生成」水印
 - [x] 3.2 主题材挑 2-3 个关键镜头（如反转瞬间）用视频生成替换动态分镜（用户 2026-12-09：先 B 后 A）
   - [x] 3.2a 按镜头选择器（实验 B）spec delta + design 0E + fresh-eyes（D-033）
     - 2026-12-09：delta 改为 MODIFIED 完整替换主 spec「图像动态化」（归档不留矛盾）；fresh-eyes 首轮 BLOCK（B1 归档矛盾、B2 重复去重无 Scenario、B3 无资产/预览失败无锚点、B4 音效/BGM/转场无证据）→ 修订后第二轮 PASS；记录见 design.md `### 0E 按镜头选择（2026-12-09）`
@@ -87,17 +90,22 @@
 - [ ] 3.3 对比结论记录（效果差距/成本差距）；若 key 未到位，台账登记「未验证-待 key」
   - 初步（2026-12-09，B 实验 3 镜）：效果差距见 3.2c（动态显著增强、构图漂移）；成本 0（免费档），3 次调用约 14.7 min；用户 2026-12-09 已选全量 20 镜（A，见 3.4），最终取舍随 3.4d 与 5.x 记录
   - 2026-12-09 免费模型能力探针（证据见 evidence §6A）：强运镜 prompt 未增加运动（强 14.4/28.2% vs 默认 16.56/35.2%，无手指动作）；首尾帧链式可行（尾帧 vs 下一镜原图 3.82/6.1%，vs 本镜 62.52/81.0%，但为快速 morph + 鬼影）；图像模型 9:16 可出 1024x1792 竖图（需 `response_format=url`，否则回 b64）；9:16 首帧 i2v 输出 720x1260（跟随竖图）且眼部/头部动作更自然，但新图构图与 R1 不同。全量 A 预计 1.5–2h；短镜（<4s，本集多数）在剪辑时长内到不了链式尾帧，只能普通 i2v
+  - 2026-12-09 CogVideoX-Flash 全量 20/20（evidence §6 R1-C2）：18.1min、0 元、无日限；动态可见但幅度约为 Agnes 的 0.5–0.8，长镜末帧冻结（镜 9/20）与全片「AI生成」水印为主要代价，5 条链式失效。取舍待用户看片后拍板（20/20 覆盖+水印/冻结 vs 13/20 覆盖+无水印/链式）
 - [ ] 3.4 竖图全量链式实验（用户 2026-12-09 选择「全量竖图 A + 链式」）
   - [x] 3.4a 按 9:16 重生成 20 张分镜图（公开 URL）并创建新 IMAGE 资产（一次性脚本；登记捷径）
     - 2026-12-09：脚本 `.local-data/regenerate_vertical_images.py` 完成 20/20；model 34 + `aspect_ratio=9:16` + `response_format=url`；新资产 121–140（v2，1024x1792，READY，当前图指针已更新）；旧图/旧视频 #120 转 SUPERSEDED，6 条 AUDIO 仍 READY；预览 `.local-data/vertical_img/contact_sheet.jpg`
   - [x] 3.4b 对 ≥4s 镜头配置首尾帧链式（`ShotDirecting.reference_frames.last` = 下一镜新图；CAMERA_MOVE 过渡提示）
     - 2026-12-09：5 条链式 9→10、10→11、13→14、20→21、24→25（26 为末镜不链）；`DirectorScene`「MVP 竖图链式实验」+ `CAMERA_MOVE`「链式过渡」；ShotDirecting 备份 `.local-data/shot_directing_backup.json`（原为空）；链式映射 `.local-data/vertical_chain_map.json`
-  - [ ] 3.4c 全量 20 镜 i2v 合成；核对 `metadata.i2v_shots` 是否 20 镜全命中，失败镜记录并补跑
+  - [x] 3.4c 全量 20 镜 i2v 合成；核对 `metadata.i2v_shots` 是否 20 镜全命中，失败镜记录并补跑
     - 2026-12-09 部分：compose 3081.2s SUCCESS，asset #141，74.7s/1080x1920/h264+aac/20.7MB；`i2v_shots=[7..19]`（13/20）；20–26 镜提交 429（免费档日限 20 次用尽，`x-daily-remaining-requests: 0`，reset 2026-12-10 00:00 +08:00；`retry-after: 1448`）降级 Ken Burns。未达 20/20，待额度重置后补跑
     - 2026-12-09 补跑加固：`.local-data/run_vertical_chain_compose_cached.py` 增加 URL 预检（20 图 + 5 尾帧，Range GET + 预签名剩余 ≥90min；`PREFLIGHT_ONLY=1` 已跑通 25/25 OK）与 i2v 片段缓存；`.local-data/regenerate_vertical_images.py` 复用前校验 URL，过期/临期自动强制重生成。**图片 URL 为 24h SigV4 预签名，本批 2026-12-10 12:19:44–12:27:35 +08:00 过期**；过期后须先重生成图片 + 刷新链式尾帧再补跑。成片 #141 已备份 `.local-data/play11_ep1_vertical13_20261209.mp4`（20,710,877B），重合成会覆盖 `media/videos/play11_ep1.mp4`
     - 补跑命令（脚本内已设轮询 900s、URL 预检、免费档 reset 闸）：`.venv/Scripts/python.exe manage.py shell -c "exec(open('.local-data/run_vertical_chain_compose_cached.py', encoding='utf-8').read())"`；`PREFLIGHT_ONLY=1` 前缀仅预检。配额闸在当前时刻返回 exit 2、不建 TaskRecord
-  - [ ] 3.4d 对比 B/基线：动态、构图、接缝、耗时、成本；更新 evidence §6 与台账
+    - 2026-12-09 CogVideoX-Flash 接入（design 0F，model 40 / provider 13 `cogvideox`）：可绕开 Agnes 免费档日限立即补跑；限制：无尾帧能力（5 条链式退化普通 i2v）、远端竖图须转 Base64 传入、免费档成片带右下角「AI生成」水印。跑片脚本 `.local-data/run_cogvideox_compose.py`（URL 预检 + Base64 data URI + 独立缓存 `.local-data/i2v_cache_cogvideox/` + `COGVIDEOX_POLL_CEILING=600` + 配置/成片备份还原）
+    - 2026-12-09 完成（R1-C2，CogVideoX）：compose 1088.9s SUCCESS（TaskRecord 94），asset #142，74.7s/1080x1920/h264+aac/30fps/27,470,007B；`i2v_shots=7–26` 20/20、`clip_count=20`；20 次真实调用 CostRecord #116–135 total 0；20 个 i2v 片段全部 1024x1792/5.108s（5 次 effective duration=10 亦为 5.108s，>5.1s 镜头末帧冻结补齐：镜 9 尾部 ~3.6s、镜 20 ~1.4s）；全片免费档「AI生成」水印。证据见 evidence §6 R1-C2
+  - [x] 3.4d 对比 B/基线：动态、构图、接缝、耗时、成本；更新 evidence §6 与台账
     - 初步（2026-12-09）：i2v 镜内帧差 19–68（Ken Burns 0–0.46）；9→10 接缝两侧与原图差异 20.03/23.3，接缝一致；竖图原生 720x1260 源，成片裁切明显小于 B 的方形源；细节待 20/20 后补全
+    - 完成（2026-12-09，R1-C2 CogVideoX vs #141 Agnes 13 镜）：动态——同窗口镜 9 19.65/46.2% vs 40.05/70.2%、镜 13 30.84/70.2% vs 63.52/84.1%（Agnes 更强约 1.3–2 倍），镜 24 19.36/37.2% vs 0/0、镜 20 33.17/67.7% vs 0.61/0%（原 Ken Burns 镜显著改善）；全片 45–74s 段运动由近 0 提升到 6–45。接缝——CogVideoX 无尾帧，5 条链式全退化，9→10/10→11/13→14 边界帧差 43.57/44.02/61.15（#141 链式 16.88/5.70/5.45），恢复硬切。耗时/成本——1088.9s vs 3081.2s（约 2.8 倍快），均 0 元；CogVideoX 无日限（约 3 并发上限）。构图——镜头 24 抽帧为紧凑面部特写、构图可用；长镜冻结与水印为主要质量代价（评估见 evidence §6）。台账已更新（verification-ledger CogVideoX 行）
+  - 取舍结论待 3.3：需用户看片后在「20/20 覆盖 + 水印/冻结」与「13/20 覆盖 + 无水印/链式」间拍板
 
 ## 4. 泛化跑（优先级最低，时间不够可砍）
 

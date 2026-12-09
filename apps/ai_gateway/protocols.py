@@ -49,6 +49,8 @@ PROTOCOLS = {
                      "types": ("VIDEO",), "path_uses_model": False},
     "agnes_video": {"family": "custom", "label": "Agnes Video（JSON）",
                     "types": ("VIDEO",), "path_uses_model": False},
+    "cogvideox": {"family": "custom", "label": "CogVideoX（智谱）",
+                  "types": ("VIDEO",), "path_uses_model": False},
 }
 
 # 五类协议家族（UI 分组/契约）；custom 下挂厂商专有实现。
