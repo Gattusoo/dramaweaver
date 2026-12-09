@@ -21,8 +21,8 @@
 
 - [x] 4.1 `test_model_discovery.py` 增加完整元数据映射测试
 - [x] 4.2 增加缺字段/部分零价/非法类型测试，断言不推断
-- [ ] 4.3 前端 `frontend-provider-model-badges` 真实后端正例验收（多模态/免费/上下文）
-  > 跨仓任务：在 `shortplayweb` 验收，本仓不代做；后端正例契约已由 4.1/4.2 覆盖。
+- [x] 4.3 前端 `frontend-provider-model-badges` 真实后端正例验收（多模态/免费/上下文）
+  > 跨仓任务：在 `shortplayweb` 验收，本仓不代做。2026-12-08 验收通过：badges change 14/14；`npm run smoke:backend -- --test provider_discovery_smoke` 23/23（隔离 Django :8011、临时 sqlite、stub Celery，无付费生成）；正例 `context_window=128000` / `supports_vision` / `is_free` 徽标与导入回读均通过；证据见 `shortplayweb/openspec/changes/frontend-provider-model-badges/evidence.md` 与 `test-results/observability/smoke-backend.jsonl`（2026-12-08T13:45:33Z）。
 
 ## 依赖
 

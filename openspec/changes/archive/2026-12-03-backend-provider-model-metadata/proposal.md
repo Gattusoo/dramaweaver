@@ -1,5 +1,7 @@
 # Proposal: 供应商模型元数据透传（上下文 / 免费 / 多模态）
 
+> ✅ **解冻并归档（2026-12-08）**：用户指令解除冻结；后端与跨仓验收均已完成（前端 badges 3.6 真实后端冒烟 23/23 通过）。按 metadata → capability 顺序先行归档；capability 仍待 MVP 结论，D-032 对其余 change 继续生效。
+
 > 由前端「AI 供应商模型分类标签」需求立项。遵循「后端改动落后端 openspec，由后端实现」：本变更的后端实施范围以 tasks.md 为准；前端已在 `shortplayweb` 的 `frontend-provider-model-badges` 中按可选字段展示。
 >
 > **归档顺序**：本 change 先于 `2026-12-03-backend-provider-model-capability` 归档（对方 proposal.md:128–130 已声明）；两者都修改 `model_catalog.py` 与 `ai-gateway/provider-management` capability，按 metadata → capability 顺序提交与归档，避免 spec delta 互相覆盖。
