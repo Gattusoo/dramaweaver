@@ -1,6 +1,7 @@
 # 文档地图（按需读取）
 
 > 目的：先定位，再读取。不要整读大文件；本页给出“任务 → 文档 → 读哪一节”。
+> GitHub 仓库入口（项目概览/快速开始）是根目录 `README.md`；本页只做仓库内部文档导航。
 > 精确行号见 `docs/engineering/repo-index.inventory.md` 的“文档章节索引”（由
 > `python scripts/repo_index.py --write` 生成，随仓库刷新）。
 > 新增文档必须在此登记；文档结构调整时同步本页。
@@ -20,6 +21,7 @@
 
 | 你要做什么 | 读什么 | 怎么读 |
 |---|---|---|
+| 初次接手 / 项目概览 | `README.md` | 整读（小）；栈、启动、目录与文档入口 |
 | 找某功能代码入口 | `docs/engineering/repo-index.md` §4/§5 | 先读语义层；文件级细节再查 inventory |
 | 改 API 契约 | `docs/API.md` | 先读顶部“阅读索引”，只读相关端点章节 |
 | 归档前 gate | skill `SKILL.md` | 按工作流；条件检查只读对应 reference |
@@ -53,6 +55,7 @@
 
 | 文档 | 量级 | 角色 | 读取方式 |
 |---|---|---|---|
+| `README.md` | 小 | GitHub 仓库入口：项目概览/快速开始/目录导航 | 整读（小） |
 | `CLAUDE.md` | 小 | 每次会话规则（技术栈/命令/硬约束 + 入口地图） | 自动 |
 | `docs/engineering/repo-index.md` | 中 | 仓库语义索引 | 整读（小） |
 | `docs/engineering/repo-index.inventory.md` | 大（生成） | 机械清单 + 文档章节索引 | 按 app/节 grep |
