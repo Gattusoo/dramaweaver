@@ -1,5 +1,7 @@
 # Proposal: Harness 扩展中心（MCP / SkillPackage / Hooks）
 
+> ❄️ **冻结待重审（2026-12-07）**：MVP 期间不实施本变更任何任务；待 `2026-12-07-backend-shortplay-agent-mvp` 结论落地后按「成片贡献导向」裁决 keep/重写/废弃。见 D-032。注意：本变更与 P2-2 存在显式环形依赖，重评时需一并拆解。
+
 > 父计划：Agent Harness 跨领域改造（P2-1）。依赖 P0-1 工具清单、P1-1 策略审批、P1-2 事件日志。
 
 ## Why

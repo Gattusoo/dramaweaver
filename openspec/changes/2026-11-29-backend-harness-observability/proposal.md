@@ -1,5 +1,7 @@
 # Proposal: Harness 可观测性（指标 / 审计 / 回放 / 告警）
 
+> ❄️ **冻结待重审（2026-12-07）**：MVP 期间不实施本变更任何任务；待 `2026-12-07-backend-shortplay-agent-mvp` 结论落地后按「成片贡献导向」裁决 keep/重写/废弃。见 D-032。
+
 > 父计划：Agent Harness 跨领域改造（P2-3）。依赖 P1-2 事件日志。
 
 ## Why

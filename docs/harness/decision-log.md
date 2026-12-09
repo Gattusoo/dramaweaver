@@ -38,6 +38,8 @@
 | D-029 | 会话交接六子项裁决：已具备（Stop hook/月度复盘/幂等）；不采纳（质量文档双源、禁用实验无基准集、高吞吐前提不成立且与 R8 冲突） |
 | D-030 | 能力优先路由：候选模型按 `model_type` 匹配，`provider_type` 只作默认/展示；拒绝按供应商/厂商拆分 |
 | D-031 | 协议优先适配器：协议为唯一分发维度，厂商名只作兼容别名；参数用契约声明而非逐模型硬编码 |
+| D-032 | MVP 重评方向：立项 shortplay-agent-mvp 补真实成片证据，冻结其余全部 12 个 active change，处置判据=成片贡献导向 |
+| D-033 | MVP 豁免 R1（用户授权，仅限本 change）；行为性代码修改仍按 R1 补 spec delta |
 | D-034 | 五类协议家族：协议=API 家族、与能力 `model_type` 正交；OpenAI 兼容一协议服务四类能力，旧按能力协议名降为别名 |
 
 ## 2026-11-29 建立经验库与首轮决策
@@ -260,6 +262,21 @@
 - **影响**：`apps/ai_gateway/protocols.py`、`adapters.py`、`parameters.py`、`model_catalog.py`、`gateway.py`；`2026-12-03-backend-provider-model-capability` P3/P4。
 - **后续**：无契约模型行为保持不变；若上游无法提供可核实的参数元数据，保持缺席而非猜测。
 
+### D-032 短剧 Agent Harness MVP：以真实成片证据重评方向，冻结全部其余 active change
+
+- **决策**：立项 `2026-12-07-backend-shortplay-agent-mvp`（轻量 change，proposal+tasks）。MVP 期间（截止 12-21 主体 / 12-28 结论）冻结其余全部 12 个 active change：6 个 harness 变更（plan-ir/canvas-protocol/canvas-web-runtime/extension-hub/learning-governance/observability，271 任务）冻结待重审；creator-mvp-p1 冻结为调优 backlog；billing-settlement-wiring 标「shared 暴露前必修」；agent-maturity 剩余 56 项、phone-sms-auth、play-editing-ux、provider-model-capability（P2-P5）、provider-model-metadata（跨仓 4.3）全部暂停。
+- **理由**：端到端五步管线与 agent loop 均已交付归档但从未用真实模型跑过一条成片；271 项 harness 治理任务立项于「没见过真东西」之时，六个变更没有一个直接改善成片质量——在证据出现之前建设治理是返工的第一来源。MVP 的本质不是建设而是补证据：分层结构（creator_flow 管线为骨 API 直跑 + assistant 对话为面创意打磨）、悬疑反转主调优 + 都市情感/其他泛化单跑、动态分镜为主 + 视频 2-3 关键镜头对比、模型不指定具体家、能用即可混合使用（阶段级归因：记录每阶段实际用的模型）、千元预算逐轮记账、五维评分（剧本/角色一致性/画面/配音/节奏）通过线 18/25 无单项 ≤2、连续两轮不涨分即砍范围出结论。处置判据=成片贡献导向：MVP 结束后用证据逐个裁决 6 变更与已实现部分（assistant 审批流/提案系统/计费闸等）的 keep/重写/废弃。
+- **被拒替代**：①直接按计划实施 271 任务（证据缺席的建设）；②MVP 与既有变更并行（违反 R2 WIP=1）；③纯管线直跑（对话式共创形态本身不被验证）；④全对话驱动（两层未验证系统叠加，尬片无法归因）。
+- **影响**：`openspec/changes/2026-12-07-backend-shortplay-agent-mvp/`（新）；12 个 active change 的 proposal.md 头部冻结标记；结论三件套（decision-log 方向定论 + 6 变更处置 + 已实现部分处置清单）另立 change 执行。
+- **后续**：MVP 期间台账实际跑到的项按三态销账；OpenAI Responses/Videos、Gemini 协议项保持原截止 12-20 不动。12-21 主体未完成不延期，按砍范围出结论执行。
+
+### D-033 MVP 豁免 R1（先契约后代码 / fresh-eyes 审查）：用户明确授权，仅限本 change
+
+- **决策**：`2026-12-07-backend-shortplay-agent-mvp` 豁免 R1 完整流程（proposal+design+specs+tasks 四件套 + fresh-eyes 审查）。MVP 以轻量两件套（proposal+tasks）立项；quality_gate SPEC-005 检查以 `--change` 手动跳过。**仅当 MVP 期间产生行为性代码修改时**，按 R1 补 spec delta 与审查记录；配置/提示词/实验脚本层面的修改不触发。
+- **理由**：MVP 的本质是探索性实验（跑真实管线+评分+裁决），预期代码改动极小（凭证配置+提示词模板迭代）；R1 的流程负担正是本次要规避的「下一个 271 任务怪物」种子。豁免须经用户明确授权（已获），并限定范围防止先例化。
+- **影响**：`2026-12-07-backend-shortplay-agent-mvp` 目录无 design.md/specs/；decision-log 本条为授权凭证。
+- **后续**：若 MVP 调优段发现需要行为性修改（如管线阶段逻辑、适配器行为），即触发 R1：补 spec delta + fresh-eyes 记录后方可继续。本豁免不适用于其他任何 change。
+
 ### D-034 五类协议家族：协议=API 家族、与能力 model_type 正交（取代 D-031 的按能力拆协议部分）
 
 - **决策**：协议注册表收敛为五类 API 家族：`openai_compat`（OpenAI 兼容）/ `openai_responses` / `anthropic_messages` / `gemini_generate` / `custom`（厂商专有实现，单能力）。协议描述「请求长什么样、路径怎么拼、怎么鉴权」，与能力 `model_type`（LLM/IMAGE/TTS/VIDEO）正交；`openai_compat` 一个协议服务四类能力，适配器按请求能力分派到 chat/images/audio/videos 端点，路径可用 `protocol_config` 覆盖。原按能力拆分的协议名（`openai_chat` / `openai_images` / `openai_audio_speech` / `openai_videos` / `custom_openai`）降级为写入别名，读侧归一为 `openai_compat`；模型级协议覆盖只在需要偏离供应商默认时使用，不再是混合模态供应商的必填项。`PROTOCOLS` 的 `family` 改为五族分组，`types` 声明支持的能力集合；`/api/ai-gateway/adapters/` 返回 `families` 五族视图并保留旧 `protocols` 能力分组兼容。`custom` 仅作家族分组键，不可作为可写 `api_protocol`（写入返回 `unknown_protocol`，须选具体实现）；`protocol_config` 仅在生效协议为 `openai_compat` 时非空，切换协议须显式清空存量配置（旧 `adapter_type` 别名参与生效协议解析）。
@@ -334,4 +351,5 @@
 - **v0.7（2026-12-05）**：新增 D-021（fresh-eyes spec 审查流程固化到 `docs/engineering/spec-review-process.md` 与 SPEC-005 提示）。
 - **v0.8（2026-12-06）**：新增 D-022（模糊需求先质询后立项，CLAUDE.md 新增 R0；同日归档 harness P0-1/P1-1/P1-2/change-set 四变更并同步主计划）。
 - **v0.9（2026-12-06）**：新增 D-030（能力优先路由，拒绝按供应商/厂商拆分）与 D-031（协议优先适配器与参数契约，拒绝逐模型硬编码）；由 `2026-12-03-backend-provider-model-capability` 实施引出。
+- **v0.10（2026-12-07）**：新增 D-032（MVP 重评方向：立项 `2026-12-07-backend-shortplay-agent-mvp`，冻结其余全部 12 个 active change，处置判据=成片贡献导向）与 D-033（MVP 豁免 R1，用户授权，仅限本 change）。
 - **v0.11（2026-12-07）**：新增 D-034（五类协议家族：协议=API 家族、与 `model_type` 正交；OpenAI 兼容一协议服务四类能力，旧按能力协议名降为别名；取代 D-031 的按能力拆协议部分）。

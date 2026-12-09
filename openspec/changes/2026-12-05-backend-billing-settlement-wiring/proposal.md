@@ -1,5 +1,7 @@
 # Proposal: 计费结算接线补全（assistant 对账 / cancel 对账 / retry 过闸 / 崩溃清扫）
 
+> ❄️ **冻结（2026-12-07），标「shared 暴露前必修」**：本变更所修 6 条路径全部仅在 shared 模式（ENABLE_BILLING_HOLD=True）触发；MVP 跑 local 模式不受影响，故不进 MVP。任何 shared 部署/对外暴露之前本变更必须先实施。见 D-032。
+
 > 状态：2026-12-05 立项。来源：B 级安全面定向核查（spec-review-process 追溯分级）发现计费面 4 个 blocking。
 > 本变更只修既有路径的接线完整性，不改计费语义、不改结算内核（wallet.py 的 hold/settle/refund 已验证正确）。
 

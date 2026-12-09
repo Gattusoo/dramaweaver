@@ -3,6 +3,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
 from django.test import TestCase, override_settings
 
 from apps.creation import tasks
@@ -317,6 +318,47 @@ class DownloadSafetyTests(TestCase):
                  patch("httpx.stream", return_value=ctx):
                 tasks._download("http://example.com/a.mp3", out)
             self.assertEqual(out.read_bytes(), b"DATA")
+
+    def _ok_stream(self):
+        stream_mock = MagicMock()
+        stream_mock.get_extra_info.return_value = ("93.184.216.34", 443)
+        resp = MagicMock()
+        resp.is_redirect = False
+        resp.raise_for_status = MagicMock()
+        resp.iter_bytes.return_value = [b"DATA"]
+        resp.extensions = {"network_stream": stream_mock}
+        resp.url.host = "example.com"
+        ctx = MagicMock()
+        ctx.__enter__ = MagicMock(return_value=resp)
+        ctx.__exit__ = MagicMock(return_value=False)
+        return ctx
+
+    def test_download_retries_transient_disconnect(self):
+        """CDN 断连（RemoteProtocolError）属瞬时故障：短退避重试后成功，不拖垮整集合成。"""
+        ctx = self._ok_stream()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "a.png"
+            with patch("apps.core.utils.url_safety.check_url", return_value="example.com"), \
+                 patch("httpx.stream", side_effect=[
+                     httpx.RemoteProtocolError("Server disconnected without sending a response."),
+                     ctx,
+                 ]) as stream, \
+                 patch("apps.creation.tasks.time.sleep") as sleep:
+                tasks._download("http://example.com/a.png", out)
+            self.assertEqual(out.read_bytes(), b"DATA")
+            self.assertEqual(stream.call_count, 2)
+            sleep.assert_called_once()
+
+    def test_download_retries_exhausted_raises(self):
+        """重试名额耗尽仍失败才上抛（由任务层落终态）。"""
+        exc = httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("apps.core.utils.url_safety.check_url", return_value="example.com"), \
+                patch("httpx.stream", side_effect=exc) as stream, \
+                patch("apps.creation.tasks.time.sleep"), \
+                self.assertRaises(httpx.RemoteProtocolError):
+            tasks._download("http://example.com/a.png", Path(tmp) / "a.png")
+        self.assertEqual(stream.call_count, tasks._DOWNLOAD_ATTEMPTS)
 
 
 class MediaPlayScopingTests(TestCase):

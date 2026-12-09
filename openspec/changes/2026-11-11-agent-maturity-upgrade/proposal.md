@@ -1,5 +1,7 @@
 # Proposal: Agent成熟度升级 - 对标Harness Agent框架 + 短剧Agent独特需求
 
+> ❄️ **冻结（2026-12-07）**：MVP 期间主计划剩余 56 项（Phase 4/5、结果指标、企业扩展期）暂停推进；待 `2026-12-07-backend-shortplay-agent-mvp` 结论落地后按「成片贡献导向」重排。见 D-032。
+
 ## Why
 
 当前短剧agent已具备harness agent的核心能力（工具调用、韧性层、预算控制、可观测性），基础架构相当成熟。但对比业界成熟框架（LangChain、AutoGPT、Claude Code、Pi Agent等），在**高级认知能力**方面存在10个关键差距，限制了agent处理复杂任务的能力。

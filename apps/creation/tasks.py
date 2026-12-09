@@ -1233,10 +1233,17 @@ def _raise_ffmpeg_error(returncode, cmd, err_chunks):
 
 
 _MAX_REDIRECTS = 3
+# 远程素材为幂等 GET：CDN 偶发断连/超时按短退避重试，避免单次网络抖动
+# 拖垮整集合成（R8：瞬时网络错误不得直接落终态）。
+_DOWNLOAD_ATTEMPTS = 3
 
 
 def _media_path(url, play_pk=None):
-    """把 /media/... 解析为 MEDIA_ROOT 内的真实路径；越界（../ 等）或非媒体路径抛 ValueError。
+    """把 /media/... 解析为本地真实路径；越界（../ 等）或非媒体路径抛 ValueError。
+
+    local 模式下受控存储键（projects/<uuid>/assets/sha256/...）的字节写在
+    LOCAL_DATA_DIR，而 /media/ 静态映射 MEDIA_ROOT；MEDIA_ROOT 缺失时按
+    存储键在受控根解析（resolve_storage_key 负责键格式与越界校验）。
 
     play_pk 给定且 URL 带剧前缀（play{id}_）时校验归属：非本剧文件拒绝，
     防止跨剧引用他剧的私有生成产物。无前缀 URL（历史数据 / 共享素材库）
@@ -1245,45 +1252,65 @@ def _media_path(url, play_pk=None):
     if not url.startswith(settings.MEDIA_URL):
         raise ValueError(f"只允许 {settings.MEDIA_URL} 下的本地文件: {url}")
     root = Path(settings.MEDIA_ROOT).resolve()
-    src = (root / url[len(settings.MEDIA_URL):]).resolve()
+    rel = url[len(settings.MEDIA_URL):]
+    src = (root / rel).resolve()
     if src != root and root not in src.parents:
         raise ValueError(f"本地路径越界: {url}")
     m = re.search(r"play(\d+)", url)
     if m and play_pk is not None and int(m.group(1)) != int(play_pk):
         raise ValueError(f"媒体文件不属于当前短剧: {url}")
-    return src
+    if src.exists():
+        return src
+    # local 模式：/media/<storage_key> 实际落在 LOCAL_DATA_DIR 的受控存储根。
+    from .workspace.storage import resolve_storage_key
+    try:
+        alt = resolve_storage_key(rel)
+    except ValueError:
+        return src
+    return alt if alt.exists() else src
 
 
 def _download(url, path, play_pk=None):
     """从 URL 或 /media/ 本地路径下载到本地文件。
 
-    - 远程：只允许公网地址（或白名单内部主机），逐跳校验重定向，防 SSRF
+    - 远程：只允许公网地址（或白名单内部主机），逐跳校验重定向，防 SSRF；
+      httpx.TransportError（断连/超时等瞬时故障）短退避重试，仍失败才上抛
     - 本地：只允许 MEDIA_ROOT 内的文件，拒绝 ../ 越界与任意绝对路径；
       play_pk 给定且 URL 带剧前缀时校验剧归属（跨剧引用拒绝）
     """
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     if url.startswith(("http://", "https://")):
-        import httpx
-
         from apps.core.utils.url_safety import check_peer, check_url
-        current = url
-        for _ in range(_MAX_REDIRECTS + 1):
-            check_url(current)
-            with httpx.stream("GET", current, follow_redirects=False, timeout=60) as resp:
-                # 连接后、读响应体前校验实际对端 IP：DNS rebinding 让连接落到内网时在此中断
-                stream = resp.extensions.get("network_stream")
-                peer = stream.get_extra_info("server_addr") if stream else None
-                check_peer((resp.url.host or "").lower(), peer)
-                if resp.is_redirect:
-                    current = str(resp.next_request.url) if resp.next_request else ""
-                    if not current:
-                        raise ValueError("重定向缺少 Location")
-                    continue
-                resp.raise_for_status()
-                with open(path, "wb") as fh:
-                    fh.writelines(resp.iter_bytes())
-                return path
-        raise ValueError(f"重定向次数超过 {_MAX_REDIRECTS}")
+
+        for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+            try:
+                current = url
+                for _ in range(_MAX_REDIRECTS + 1):
+                    check_url(current)
+                    with httpx.stream("GET", current, follow_redirects=False, timeout=60) as resp:
+                        # 连接后、读响应体前校验实际对端 IP：DNS rebinding 让连接落到内网时在此中断
+                        stream = resp.extensions.get("network_stream")
+                        peer = stream.get_extra_info("server_addr") if stream else None
+                        check_peer((resp.url.host or "").lower(), peer)
+                        if resp.is_redirect:
+                            current = str(resp.next_request.url) if resp.next_request else ""
+                            if not current:
+                                raise ValueError("重定向缺少 Location")
+                            continue
+                        resp.raise_for_status()
+                        with open(path, "wb") as fh:
+                            fh.writelines(resp.iter_bytes())
+                        return path
+                raise ValueError(f"重定向次数超过 {_MAX_REDIRECTS}")
+            except httpx.TransportError as exc:
+                if attempt >= _DOWNLOAD_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "素材下载中断（第 %s/%s 次）：%s，短退避后重试",
+                    attempt, _DOWNLOAD_ATTEMPTS, exc,
+                )
+                time.sleep(0.5 * attempt)
+        raise AssertionError("unreachable")  # pragma: no cover
     import shutil
     shutil.copyfile(_media_path(url, play_pk), path)
     return path
@@ -1428,6 +1455,38 @@ def _video_input_segment(path, role, planned=None, canvas=None):
     }
 
 
+def _video_shot_selection(play, episode_shot_ids):
+    """解析 Play.gen_params.video_shot_ids（MVP 3.2 实验 B）。
+
+    返回 None：键缺省/null，保持既有行为（video_model 非空即全量尝试 i2v）。
+    返回集合：本集仅这些 Shot PK 尝试 i2v（空集合 = 全部 Ken Burns）。
+    元素必须是整数（bool 除外）且属于该剧；否则 ValueError（fail-closed，
+    合成在发起任何 VIDEO 调用/创建资产前失败）。属于本剧其他分集的 ID 在
+    当次分集合成时忽略，避免多分集共用一个 Play 级键时互相阻塞。
+    """
+    params = getattr(play, "gen_params", None)
+    if not isinstance(params, dict) or "video_shot_ids" not in params:
+        return None
+    raw = params.get("video_shot_ids")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or any(
+            isinstance(v, bool) or not isinstance(v, int) for v in raw):
+        raise ValueError("gen_params.video_shot_ids 必须是镜头 ID 整数数组")
+    selected = set(raw)
+    if not selected:
+        return set()
+    play_ids = set(Shot.objects.filter(
+        scene__episode__play=play, pk__in=selected,
+    ).values_list("pk", flat=True))
+    unknown = sorted(selected - play_ids)
+    if unknown:
+        raise ValueError(
+            "gen_params.video_shot_ids 包含不属于本剧的镜头 ID: "
+            + ", ".join(map(str, unknown)))
+    return selected & set(episode_shot_ids)
+
+
 def _video_segment(tmp, shot, image_asset, config, duration, canvas=None):
     """尝试图生视频；未配置/未实现/失败返回 None（降级 Ken Burns）。
 
@@ -1472,12 +1531,16 @@ def _video_segment(tmp, shot, image_asset, config, duration, canvas=None):
         return None
 
 
-def _make_segment(tmp, shot, image_asset, config, style, index, duration, canvas=None, allow_i2v=True):
+def _make_segment(tmp, shot, image_asset, config, style, index, duration, canvas=None,
+                  allow_i2v=True, video_shot_ids=None):
     """生成单 Shot 动态片段输入规格（一次编码，不在片段级再编码）。duration 为计划时长。
 
     allow_i2v=False（预览）时不调用付费图生视频模型，直接 Ken Burns。
+    video_shot_ids：None 表示全量尝试；集合表示仅命中 Shot PK 尝试（MVP 3.2 B）。
     """
-    vseg = _video_segment(tmp, shot, image_asset, config, float(duration), canvas) if allow_i2v else None
+    vseg = None
+    if allow_i2v and (video_shot_ids is None or shot.pk in video_shot_ids):
+        vseg = _video_segment(tmp, shot, image_asset, config, float(duration), canvas)
     if vseg:
         return vseg
     img_path = _download(image_asset.artifact_url, tmp / f"s{shot.pk}.jpg",
@@ -2016,7 +2079,9 @@ def _compose(record, preview=False):
     产出 PREVIEW 且不写 Episode 字段（D11）。
 
     创作参数（任务 1.4）：Play.gen_params.aspect_ratio 覆盖默认画布；
-    Play.gen_params.style 命中配方 grade 时覆盖合成风格。"""
+    Play.gen_params.style 命中配方 grade 时覆盖合成风格。
+    Play.gen_params.video_shot_ids 限定图生视频镜头（MVP 3.2 B）；非法值
+    fail-closed（在无分镜/缺画面检查与任何素材下载之前报错）。"""
     episode = record.episode
     play = episode.play
     config = _config(play)
@@ -2024,6 +2089,7 @@ def _compose(record, preview=False):
     resolved = resolve_gen_params(play, config)
     canvas = _canvas(style, preview, aspect_ratio=resolved["effective"].get("aspect_ratio"))
     shots = list(Shot.objects.filter(scene__episode=episode).order_by("scene__scene_number", "shot_number"))
+    video_shot_ids = _video_shot_selection(play, {shot.pk for shot in shots})
     if not shots:
         raise ValueError("该集无分镜，无法合成视频")
     trim_voice = style.get("voice_trim_silence", True) is not False
@@ -2079,13 +2145,18 @@ def _compose(record, preview=False):
 
         # 2. 生成片段（时长取计划值）与配音映射
         segments, seg_of_shot, voice_map, voice_durations, sfx_map = [], {}, {}, {}, {}
+        i2v_shots = []  # 实际成功使用图生视频的镜头（失败降级不计）
         for i, slot in enumerate(slots):
             if slot is not None:
                 segments.append(slot)
                 continue
             shot, image_asset, voice_path, voice_seconds = body[i - first_body]
-            segments.append(_make_segment(tmp, shot, image_asset, config, style, i - first_body,
-                                          planned[i], canvas, allow_i2v=not preview))
+            seg = _make_segment(tmp, shot, image_asset, config, style, i - first_body,
+                                planned[i], canvas, allow_i2v=not preview,
+                                video_shot_ids=video_shot_ids)
+            segments.append(seg)
+            if seg.get("kind") == "video":
+                i2v_shots.append(shot.pk)
             seg_of_shot[shot.pk] = i
             if voice_path:
                 voice_map[i] = voice_path
@@ -2164,6 +2235,7 @@ def _compose(record, preview=False):
                 status=AssetStatus.READY, artifact_url=url,
                 metadata={"duration_seconds": duration, "clip_count": len(body),
                           "canvas": [canvas["w"], canvas["h"]], "media": media_info,
+                          "i2v_shots": i2v_shots,
                           **({"gen_params": resolved["effective"]} if resolved["effective"] else {}),
                           **({"unsupported_params": resolved["unsupported_params"]}
                              if resolved["unsupported_params"] else {})},
@@ -2190,6 +2262,7 @@ def _compose(record, preview=False):
             metadata={"duration_seconds": duration, "clip_count": len(body),
                       "poster_url": poster_url, "transition_style": trans,
                       "video_encoder": vcodec, "media": media_info, "timeline": timeline,
+                      "i2v_shots": i2v_shots,
                       # 本次合成实际用到的素材 id：合成期间若发生 redo，素材会被换新，
                       # _after_video_ready 据此判定成片已过时并补派一次合成（否则旧成片
                       # 会被当成该集最终成片直接发布）。

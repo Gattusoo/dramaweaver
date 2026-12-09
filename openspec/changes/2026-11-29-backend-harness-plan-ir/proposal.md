@@ -1,5 +1,7 @@
 # Proposal: Harness 计划 IR 与执行约束
 
+> ❄️ **冻结待重审（2026-12-07）**：MVP 期间不实施本变更任何任务；待 `2026-12-07-backend-shortplay-agent-mvp` 结论落地后按「成片贡献导向」裁决 keep/重写/废弃。见 D-032。
+
 > 父计划：Agent Harness 跨领域改造（P1-3）。依赖 P0-1 工具清单、P1-1 审批、P1-2 事件日志。
 > 状态：规划中（0 任务）。2026-11-30 依据 `docs/research/plan-ir-execution-survey.md` 修订为三阶段；此前 40 任务一次性实施的拆分作废。2026-12-01 依据 `docs/research/plan-ir-blocker-decisions.md` 并入 B1–B8 决策：`ask_user` 单入口、执行期副作用工具步骤绑定、暂停态生命周期、三层存储、宿主 outcome 终止。
 

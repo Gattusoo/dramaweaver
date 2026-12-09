@@ -1,5 +1,7 @@
 # Proposal: Harness 学习治理（技能候选 / 版本 / 审核）
 
+> ❄️ **冻结待重审（2026-12-07）**：MVP 期间不实施本变更任何任务；待 `2026-12-07-backend-shortplay-agent-mvp` 结论落地后按「成片贡献导向」裁决 keep/重写/废弃。见 D-032。注意：本变更与 P2-1 存在显式环形依赖，重评时需一并拆解。
+
 > 父计划：Agent Harness 跨领域改造（P2-2）。依赖 P0-2 RunSpec、P2-1 SkillPackage。
 
 ## Why

@@ -1,27 +1,45 @@
 """视频合成质量修复测试（openspec change: backend-ffmpeg-quality-distribution，任务组 1-5）。"""
+import hashlib
 import re
 import shutil
-import unittest
 import subprocess
 import tempfile
+import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from django.conf import settings
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 
-from apps.creation import tasks
-from apps.creation.models import (
-    AgentConfig, Asset, AssetLibrary, AssetStatus, AssetType, AuditMode, Episode, Play, Scene, Shot, TaskRecord, TaskStatus, TaskType,
-)
 from apps.ai_gateway.models import (
-    AIModel, AIProvider,
+    AIModel,
+    AIProvider,
 )
 from apps.core.system.models import (
-    CustomUser, UserRole,
+    CustomUser,
+    UserRole,
+)
+from apps.creation import tasks
+from apps.creation.models import (
+    AgentConfig,
+    Asset,
+    AssetLibrary,
+    AssetStatus,
+    AssetType,
+    AuditMode,
+    Episode,
+    Play,
+    Scene,
+    Shot,
+    TaskRecord,
+    TaskStatus,
+    TaskType,
 )
 from apps.distribution.models import (
-    SubtitleSourceType, SubtitleStatus, SubtitleTrack,
+    SubtitleSourceType,
+    SubtitleStatus,
+    SubtitleTrack,
 )
 
 
@@ -36,6 +54,46 @@ def _graph(segments, voice_map=None, bgm=None, subtitle=None, watermark=None, td
     offsets, total, starts = tasks._xfade_timeline(durs, td)
     return tasks._build_filtergraph(segments, subtitle, voice_map or {}, bgm, style or {}, "",
                                     td, "fade", offsets, total, starts, watermark=watermark)
+
+
+class LocalStorageMediaPathTests(SimpleTestCase):
+    """local 模式：/media/<storage_key> 的字节在 LOCAL_DATA_DIR，合成解析需回退到受控根。"""
+
+    def _key(self, ext="mp3"):
+        digest = hashlib.sha256(b"asset-bytes").hexdigest()
+        return digest, f"projects/{uuid.uuid4()}/assets/sha256/{digest[:2]}/{digest}.{ext}"
+
+    def test_media_path_falls_back_to_local_data_dir(self):
+        _, key = self._key()
+        with tempfile.TemporaryDirectory() as media_root, \
+                tempfile.TemporaryDirectory() as local_dir:
+            src = Path(local_dir) / key
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"asset-bytes")
+            with override_settings(IS_LOCAL_MODE=True, LOCAL_DATA_DIR=local_dir,
+                                   MEDIA_ROOT=media_root):
+                path = tasks._media_path(f"/media/{key}")
+            self.assertEqual(Path(path), src.resolve())
+            self.assertEqual(Path(path).read_bytes(), b"asset-bytes")
+
+    def test_media_path_plain_media_stays_in_media_root(self):
+        with tempfile.TemporaryDirectory() as media_root, \
+                tempfile.TemporaryDirectory() as local_dir:
+            src = Path(media_root) / "videos" / "x.mp4"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"video")
+            with override_settings(IS_LOCAL_MODE=True, LOCAL_DATA_DIR=local_dir,
+                                   MEDIA_ROOT=media_root):
+                path = tasks._media_path("/media/videos/x.mp4")
+            self.assertEqual(Path(path), src.resolve())
+
+    def test_media_path_storage_key_traversal_rejected(self):
+        with tempfile.TemporaryDirectory() as media_root, \
+                tempfile.TemporaryDirectory() as local_dir, \
+                override_settings(IS_LOCAL_MODE=True, LOCAL_DATA_DIR=local_dir,
+                                  MEDIA_ROOT=media_root), \
+                self.assertRaises(ValueError):
+            tasks._media_path("/media/../secret.mp3")
 
 
 class FiltergraphAudioTests(SimpleTestCase):
