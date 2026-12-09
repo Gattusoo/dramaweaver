@@ -11,7 +11,7 @@
 | R1 | 2026-12-08 | 悬疑反转 | agnes-2.5-flash（provider 3） | agnes-2.5-flash（provider 3） | agnes-image-2.5-flash（provider 11；定妆照 2 + 分镜图 20） | heygen-voice-1-turbo:free（provider 5；VoiceProfile meredith/weston） | — | 首跑基线；后补默认声线启用 TTS | 0（发现模型 cost_config 为空；LLM 2 次 671→1289 tokens；图像 22 次；TTS 6 次） |
 | R1-B（视频实验 B） | 2026-12-09 | 悬疑反转（复用 R1 Play 11 素材） | —（复用） | —（复用） | —（复用） | —（复用） | agnes-video-2.5-flash（provider 10 / model 36，`api_protocol=agnes_video`） | 仅重合成：`gen_params.video_shot_ids=[9,13,24]`，`AGNES_VIDEO_POLL_CEILING=900` | 0（CostRecord #73–75）；3 次上游调用约 14.7 min |
 | R1-C（视频实验 C：竖图+链式） | 2026-12-09 | 悬疑反转（复用 R1 Play 11 素材） | —（复用） | —（复用） | agnes-image-2.5-flash（model 34，9:16 重生成 20 张，1024x1792） | —（复用） | agnes-video-2.5-flash（model 36） | 20 镜全量 i2v；≥4s 的 9/10/13/20/24 配置首尾帧链式（9→10、10→11、13→14、20→21、24→25） | 0（免费档）；13/20 成功，20–26 镜遇免费日限 429（20 次/日，当日剩余 0，2026-12-10 00:00 +08:00 重置） |
-| R2（泛化候选，Play 12） | 2026-12-08 | 都市重生（外卖员重生回2000年） | agnes-2.5-flash（OUTLINE）/ agnes-3.0-flash（EPISODE_SCRIPT，provider 3） | provider 3（模型未记录） | 商汤 provider 12（模型未记录） | provider 5（OpenRouter） | — | 非计划轮次的历史完整真实跑；成片 206.7s；是否计入泛化槽位待用户确认 | 0（CostRecord 0） |
+| R2（泛化候选，Play 12） | 2026-12-08 | 都市重生（外卖员重生回2000年） | agnes-2.5-flash（OUTLINE）/ agnes-3.0-flash（EPISODE_SCRIPT，provider 3） | provider 3（模型未记录） | 商汤 provider 12（模型未记录） | provider 5（OpenRouter） | — | 非计划轮次的历史完整真实跑；成片 206.7s；已确认计入 4.2（2026-12-09） | 0（CostRecord 0） |
 
 > 免费模型（2026-12-08 用户提供）：文生图 `agnes-image-2.0-flash` / `agnes-image-2.1-flash` / `agnes-image-2.5-flash`；文生视频 `agnes-video-2.5-flash`。R1 图像使用 `agnes-image-2.5-flash`（免费档）。
 
