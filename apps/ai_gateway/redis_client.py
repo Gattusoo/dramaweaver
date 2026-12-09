@@ -5,6 +5,7 @@
 保证功能可用且便于测试。
 """
 import logging
+import threading
 import time
 import uuid
 
@@ -19,6 +20,8 @@ class MemoryStore:
     def __init__(self):
         self._data = {}
         self._zsets = {}  # key -> {member: score}
+        # 并发限流的「清理过期 + 计数 + 写入」必须对同一进程内线程原子。
+        self._lock = threading.RLock()
 
     def get(self, key):
         item = self._data.get(key)
@@ -90,31 +93,53 @@ class MemoryStore:
 
     def zadd(self, key, member, score):
         """添加/覆盖成员；key 不存在则创建。返回是否新增（1=新增 0=覆盖）。"""
-        z = self._zset(key, create=True)
-        added = member not in z
-        z[member] = float(score)
-        return 1 if added else 0
+        with self._lock:
+            z = self._zset(key, create=True)
+            added = member not in z
+            z[member] = float(score)
+            return 1 if added else 0
 
     def zcard(self, key):
-        return len(self._zset(key) or {})
+        with self._lock:
+            return len(self._zset(key) or {})
 
     def zremrangebyscore(self, key, min_score, max_score):
         """删除 score ∈ [min, max] 的成员，返回删除数。"""
-        z = self._zset(key)
-        if not z:
-            return 0
-        stale = [m for m, s in z.items() if min_score <= s <= max_score]
-        for m in stale:
-            del z[m]
-        return len(stale)
+        with self._lock:
+            z = self._zset(key)
+            if not z:
+                return 0
+            stale = [m for m, s in z.items() if min_score <= s <= max_score]
+            for m in stale:
+                del z[m]
+            return len(stale)
 
     def zrem(self, key, member):
         """删除成员，返回是否删除（0/1）。"""
-        z = self._zset(key)
-        if not z or member not in z:
-            return 0
-        del z[member]
-        return 1
+        with self._lock:
+            z = self._zset(key)
+            if not z or member not in z:
+                return 0
+            del z[member]
+            return 1
+
+    def acquire_slot(self, key, member, score, limit, now=None):
+        """原子清理过期租约并在未达上限时写入成员。
+
+        返回 True 表示占用成功；False 表示已达并发上限。清理/计数/写入
+        在同一把进程内锁内完成，避免并发 acquire 全部通过上限检查。
+        """
+        if now is None:
+            now = time.time()
+        with self._lock:
+            z = self._zset(key, create=True)
+            stale = [m for m, s in z.items() if s <= now]
+            for m in stale:
+                del z[m]
+            if len(z) >= limit:
+                return False
+            z[member] = float(score)
+            return True
 
 
 class RedisStore:
@@ -200,6 +225,37 @@ class RedisStore:
     def zrem(self, key, member):
         value = self._call("zrem", key, member)
         return self._fallback.zrem(key, member) if value is _MISSING else int(value)
+
+    def acquire_slot(self, key, member, score, limit, now=None):
+        """WATCH/MULTI 原子占用并发租约（跨进程限流的关键路径）。
+
+        单条命令的 zremrangebyscore/zcard/zadd 序列在并发下会同时通过上限
+        检查；这里用乐观事务重试，达到上限返回 False，异常时降级内存实现。
+        """
+        if now is None:
+            now = time.time()
+        try:
+            from redis.exceptions import WatchError
+
+            with self._redis.pipeline() as pipe:
+                while True:
+                    try:
+                        pipe.watch(key)
+                        pipe.zremrangebyscore(key, 0, now)
+                        current = pipe.zcard(key)
+                        if current >= limit:
+                            pipe.unwatch()
+                            return False
+                        pipe.multi()
+                        pipe.zadd(key, {member: score})
+                        pipe.execute()
+                        return True
+                    except WatchError:
+                        continue
+        except Exception as exc:  # noqa: BLE001 — redis.RedisError / 连接错误
+            logger.warning("Redis acquire_slot 失败，本次降级为内存存储: %s", exc)
+            return self._fallback.acquire_slot(
+                key, member, score, limit, now=now)
 
 
 _MISSING = object()

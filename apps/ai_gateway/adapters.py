@@ -20,6 +20,7 @@ import httpx
 from .errors import AIGatewayError
 from .http import safe_post, safe_request, safe_stream
 from .protocols import (
+    RUNTIME_DEFAULT_BY_TYPE,
     custom_openai_path,
     join_api_url,
     resolve_model_protocol,
@@ -186,16 +187,16 @@ class OpenAICompatLLMAdapter(LLMAdapter):
         self.base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
         self.api_key = get_api_key(provider)
         self.timeout = timeout_seconds
-        self.protocol = protocol or resolve_model_protocol(provider, model) or "openai_chat"
+        self.protocol = protocol or resolve_model_protocol(provider, model) or "openai_compat"
         self.model = model
 
     def _endpoint(self):
         # base_url 形如 https://api.deepseek.com/v1 -> /chat/completions
-        if self.protocol == "custom_openai":
+        if self.protocol in ("openai_compat", "custom_openai"):
             path = custom_openai_path(getattr(self.provider, "protocol_config", None),
                                       "chat_path")
-            return join_api_url(self.base_url, "custom_openai", path)
-        return join_api_url(self.base_url, "openai_chat", "/chat/completions")
+            return join_api_url(self.base_url, "openai_compat", path)
+        return join_api_url(self.base_url, "openai_compat", "/chat/completions")
 
     def _headers(self):
         return {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
@@ -740,15 +741,15 @@ class OpenAICompatImageAdapter(ImageAdapter):
         self.base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
         self.api_key = get_api_key(provider)
         self.timeout = timeout_seconds
-        self.protocol = protocol or resolve_model_protocol(provider, model) or "openai_images"
+        self.protocol = protocol or resolve_model_protocol(provider, model) or "openai_compat"
         self.model = model
 
     def _endpoint(self):
-        if self.protocol == "custom_openai":
+        if self.protocol in ("openai_compat", "custom_openai"):
             path = custom_openai_path(getattr(self.provider, "protocol_config", None),
                                       "images_path")
-            return join_api_url(self.base_url, "custom_openai", path)
-        return join_api_url(self.base_url, "openai_images", "/images/generations")
+            return join_api_url(self.base_url, "openai_compat", path)
+        return join_api_url(self.base_url, "openai_compat", "/images/generations")
 
     def generate(self, prompt, reference_images=None, parameters=None):
         parameters = parameters or {}
@@ -1051,15 +1052,15 @@ class OpenAICompatTTSAdapter(TTSAdapter):
         self.base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
         self.api_key = get_api_key(provider)
         self.timeout = timeout_seconds
-        self.protocol = protocol or resolve_model_protocol(provider, model) or "openai_audio_speech"
+        self.protocol = protocol or resolve_model_protocol(provider, model) or "openai_compat"
         self.model = model
 
     def _endpoint(self):
-        if self.protocol == "custom_openai":
+        if self.protocol in ("openai_compat", "custom_openai"):
             path = custom_openai_path(getattr(self.provider, "protocol_config", None),
                                       "audio_path")
-            return join_api_url(self.base_url, "custom_openai", path)
-        return join_api_url(self.base_url, "openai_audio_speech", "/audio/speech")
+            return join_api_url(self.base_url, "openai_compat", path)
+        return join_api_url(self.base_url, "openai_compat", "/audio/speech")
 
     def _strict_fields(self, parameters):
         negotiation = parameters.get("_negotiation") or {}
@@ -1373,6 +1374,186 @@ class HailuoVideoAdapter(VideoAdapter):
                 "duration_seconds": file_info.get("duration", 0), "error": raw}
 
 
+class AgnesVideoAdapter(VideoAdapter):
+    """Agnes 视频（JSON 创建；资源语义同 OpenAI Videos）。
+
+    上游 `/videos` 仅接受 `application/json`：图生视频用 `mode="keyframe"` +
+    `first_frame`（可带 `last_frame`），纯文生视频用 `mode="text"`；
+    multipart / `input_reference` / `image_url` 等字段会被拒绝。轮询
+    `GET /videos/{id}`（状态 queued/in_progress/completed/failed），完成后
+    `GET /videos/{id}/content` 取 mp4 字节。`metadata.url` 仅诊断，不用于下载
+    （避免绕过 SSRF 校验）。
+    """
+
+    _STATUS_MAP: ClassVar[dict[str, str]] = {
+        "queued": "pending",
+        "in_progress": "processing",
+        "processing": "processing",
+        "completed": "completed",
+        "failed": "failed",
+        "canceled": "failed",
+        "cancelled": "failed",
+        "expired": "failed",
+    }
+    _DEFAULT_PROMPT = "自然连贯的微运动，人物自然呼吸与眨眼，保持原有画面构图与角色风格"
+    _MIN_SECONDS = 4
+    _MAX_SECONDS = 12
+
+    def __init__(self, provider, timeout_seconds=120, protocol=None, model=None):
+        self.provider = provider
+        self.base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
+        self.api_key = get_api_key(provider)
+        self.timeout = timeout_seconds
+        self.protocol = protocol or "agnes_video"
+        self.model = model
+        self._param_warnings = []
+
+    def _videos_path(self):
+        return "/videos"
+
+    def _create_url(self):
+        return join_api_url(self.base_url, self.protocol, self._videos_path())
+
+    def _poll_url(self, task_id):
+        return join_api_url(self.base_url, self.protocol,
+                            f"{self._videos_path()}/{task_id}")
+
+    def _content_url(self, task_id):
+        return join_api_url(self.base_url, self.protocol,
+                            f"{self._videos_path()}/{task_id}/content")
+
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json"}
+
+    @staticmethod
+    def _task_id(payload):
+        """取任务标识：优先 id，缺失回退 task_id；拒绝空值/路径分隔符。"""
+        task_id = payload.get("id") or payload.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise RuntimeError("Agnes 视频提交未返回任务 id")
+        task_id = task_id.strip()
+        if "/" in task_id or "\\" in task_id:
+            raise RuntimeError(f"Agnes 视频任务 id 非法: {task_id!r}")
+        return task_id
+
+    @staticmethod
+    def _parse_seconds(value):
+        """秒数字符串/数值 → float；缺失或非法返回 None。"""
+        if value in (None, ""):
+            return None
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return None
+        return seconds if seconds > 0 else None
+
+    def _validate_image_url(self, image_url):
+        parsed = urlparse(image_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "agnes_video 需要绝对 http(s) 图片 URL（本地路径/data URI 不支持）")
+
+    def _duration_seconds(self, parameters):
+        """duration → (seconds 字符串或 None, 警告或 None)。"""
+        if "duration" not in parameters or parameters.get("duration") is None:
+            return None, None
+        requested = parameters.get("duration")
+        if isinstance(requested, bool):
+            return None, self._duration_warning(requested, None)
+        try:
+            value = float(requested)
+        except (TypeError, ValueError):
+            return None, self._duration_warning(requested, None)
+        seconds = round(value)
+        clamped = min(self._MAX_SECONDS, max(self._MIN_SECONDS, seconds))
+        if clamped != value:
+            return str(clamped), self._duration_warning(requested, clamped)
+        return str(clamped), None
+
+    def _duration_warning(self, requested, effective):
+        return {"code": "param_invalid", "param": "duration",
+                "requested": requested, "effective": effective,
+                "model": getattr(self.model, "model_name", "")}
+
+    def image_to_video(self, image_url, parameters=None, *, wait=True):
+        parameters = parameters or {}
+        if image_url:
+            self._validate_image_url(image_url)
+        self._param_warnings = []
+        prompt = str(parameters.get("prompt") or "").strip() or self._DEFAULT_PROMPT
+        body = {
+            "model": parameters.get("model") or getattr(self.model, "model_name", ""),
+            "prompt": prompt,
+        }
+        if image_url:
+            body["mode"] = "keyframe"
+            body["first_frame"] = image_url
+            last_frame = parameters.get("last_frame_image")
+            if last_frame:
+                self._validate_image_url(last_frame)
+                body["last_frame"] = last_frame
+        else:
+            body["mode"] = "text"
+        seconds, warning = self._duration_seconds(parameters)
+        if seconds:
+            body["seconds"] = seconds
+        if warning:
+            self._param_warnings.append(warning)
+
+        resp = safe_post(self.provider, self._create_url(), headers=self._headers(),
+                         json=body, timeout=self.timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            raise TypeError("Agnes 视频提交响应格式非法")
+        task_id = self._task_id(payload)
+        return self._poll(task_id, wait, parameters,
+                          create_seconds=payload.get("seconds"))
+
+    def _poll(self, task_id, wait, parameters, *, create_seconds=None):
+        if not wait:
+            return {"url": "", "duration_seconds": 0, "task_id": task_id,
+                    "pending": True, "_param_warnings": self._param_warnings}
+        interval = float(os.environ.get("AGNES_VIDEO_POLL_INTERVAL", VIDEO_POLL_INTERVAL))
+        ceiling = float(os.environ.get("AGNES_VIDEO_POLL_CEILING", VIDEO_POLL_CEILING))
+        deadline = time.time() + ceiling
+        while True:
+            if time.time() > deadline:
+                raise TimeoutError(f"Agnes 视频生成超时（>{ceiling}s），task_id={task_id}")
+            poll = safe_request(self.provider, "GET", self._poll_url(task_id),
+                                headers=self._headers(), timeout=self.timeout)
+            poll.raise_for_status()
+            state = poll.json()
+            if not isinstance(state, dict):
+                raise TypeError("Agnes 视频轮询响应格式非法")
+            raw = str(state.get("status") or "")
+            status = self._STATUS_MAP.get(raw, "processing")
+            if status == "completed":
+                content = safe_request(self.provider, "GET",
+                                       self._content_url(task_id),
+                                       headers=self._headers(), timeout=self.timeout)
+                content.raise_for_status()
+                duration = (self._parse_seconds(create_seconds)
+                            or self._parse_seconds(state.get("seconds"))
+                            or 0.0)
+                return {"url": "", "video_bytes": content.content,
+                        "duration_seconds": duration, "task_id": task_id,
+                        "_param_warnings": self._param_warnings}
+            if status == "failed":
+                error = state.get("error") or state.get("message") or raw or "unknown"
+                if isinstance(error, dict):
+                    error = error.get("message") or str(error)
+                raise RuntimeError(f"Agnes 视频生成失败，task_id={task_id}: {error}")
+            time.sleep(interval)
+
+    def _submit(self, image_url, parameters):
+        raise NotImplementedError  # 由 image_to_video 内联实现
+
+    def _poll_once(self, task_id):
+        raise NotImplementedError  # 由 _poll 内联实现
+
+
 class OpenAIVideosAdapter(VideoAdapter):
     """OpenAI Videos 兼容协议（POST /videos multipart → 轮询 → 下载内容）。"""
 
@@ -1389,12 +1570,12 @@ class OpenAIVideosAdapter(VideoAdapter):
         self.base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
         self.api_key = get_api_key(provider)
         self.timeout = timeout_seconds
-        self.protocol = protocol or "openai_videos"
+        self.protocol = protocol or "openai_compat"
         self.model = model
         self._param_warnings = []
 
     def _videos_path(self):
-        if self.protocol == "custom_openai":
+        if self.protocol in ("openai_compat", "custom_openai"):
             return custom_openai_path(getattr(self.provider, "protocol_config", None),
                                       "videos_path")
         return "/videos"
@@ -1651,39 +1832,33 @@ SUPPORTED_ADAPTERS = {
 }
 
 
-# 协议注册表：协议标识 -> 适配器实现（按线协议，不按厂商）。
+# 协议注册表：五类协议家族实现（不按厂商、不按模态拆协议）。
+# openai_compat 一个协议服务四类能力（按请求能力分派），其余为单协议实现。
 PROTOCOL_ADAPTERS = {
-    "openai_chat": OpenAICompatLLMAdapter,
     "openai_responses": OpenAIResponsesLLMAdapter,
     "anthropic_messages": ClaudeLLMAdapter,
     "gemini_generate": GeminiGenerateAdapter,
-    "openai_images": OpenAICompatImageAdapter,
     "comfyui_workflow": SDImageAdapter,
     "bfl_async": FluxImageAdapter,
-    "openai_audio_speech": OpenAICompatTTSAdapter,
     "azure_speech": AzureTTSAdapter,
     "cosyvoice_http": CosyVoiceTTSAdapter,
     "edge_speech": EdgeTTSAdapter,
     "minimax_t2a": MiniMaxTTSAdapter,
-    "openai_videos": OpenAIVideosAdapter,
     "kling_async": KlingVideoAdapter,
     "hailuo_async": HailuoVideoAdapter,
+    "agnes_video": AgnesVideoAdapter,
 }
 
-# custom_openai 按请求能力选择同一线格式的适配器实现。
-_CUSTOM_OPENAI_BY_CAPABILITY = {
+# openai_compat 按请求能力选择同一线格式的适配器实现。
+_OPENAI_COMPAT_BY_CAPABILITY = {
     "LLM": OpenAICompatLLMAdapter,
     "IMAGE": OpenAICompatImageAdapter,
     "TTS": OpenAICompatTTSAdapter,
     "VIDEO": OpenAIVideosAdapter,
 }
 
-_RUNTIME_DEFAULTS = {
-    "LLM": "openai_chat",
-    "IMAGE": "openai_images",
-    "TTS": "cosyvoice_http",
-    "VIDEO": "kling_async",
-}
+# 协议解析失败时按请求能力回退；与 protocols.RUNTIME_DEFAULT_BY_TYPE 同一来源。
+_RUNTIME_DEFAULTS = RUNTIME_DEFAULT_BY_TYPE
 
 
 def _requested_capability(provider, model, capability):
@@ -1702,9 +1877,10 @@ def _requested_capability(provider, model, capability):
 def resolve_runtime_protocol(provider, model=None, capability=None):
     """解析运行期协议：model.api_protocol → provider.api_protocol → 旧别名 → 能力默认。
 
-    返回协议标识；显式配置了未知协议时抛 AIGatewayError（不回退到任意协议）。
+    旧名/厂商别名统一归一为五类协议实现键；显式配置了未知协议时抛
+    AIGatewayError（不回退到任意协议）。
     """
-    from .protocols import PROTOCOL_ALIASES, PROTOCOLS
+    from .protocols import PROTOCOLS, normalize_protocol
 
     def _explicit(value, source):
         if value in (None, ""):
@@ -1716,12 +1892,13 @@ def resolve_runtime_protocol(provider, model=None, capability=None):
         value = value.strip()
         if not value:
             return None
-        if value not in PROTOCOLS:
+        normalized = normalize_protocol(value)
+        if normalized is None:
             raise AIGatewayError(
                 f"unknown_protocol: {source} 配置了未知协议 {value}；"
                 f"支持: {', '.join(sorted(PROTOCOLS))}"
             )
-        return value
+        return normalized
 
     protocol = None
     if model is not None:
@@ -1730,10 +1907,10 @@ def resolve_runtime_protocol(provider, model=None, capability=None):
         protocol = _explicit(getattr(provider, "api_protocol", None), "provider.api_protocol")
     if protocol is None:
         alias = (getattr(provider, "adapter_type", "") or "").strip().lower()
-        protocol = PROTOCOL_ALIASES.get(alias)
+        protocol = normalize_protocol(alias)
     if protocol is None:
         protocol = _RUNTIME_DEFAULTS.get(_requested_capability(provider, model, capability),
-                                         "openai_chat")
+                                         "openai_compat")
     return protocol
 
 
@@ -1742,7 +1919,7 @@ def build_adapter(provider, model=None, capability=None):
 
     - 协议解析：model.api_protocol → provider.api_protocol → 旧 adapter_type
       别名 → 请求能力默认。
-    - 协议必须与请求能力族匹配（custom_openai 跨族兜底），否则抛
+    - 协议必须支持请求能力（五类协议各自声明支持的能力集合），否则抛
       AIGatewayError（前缀 protocol_capability_mismatch）。
     - 旧调用方式 `build_adapter(provider)` 仍可用（按 provider_type 推断能力）。
     """
@@ -1752,14 +1929,14 @@ def build_adapter(provider, model=None, capability=None):
     protocol = resolve_runtime_protocol(provider, model=model, capability=requested)
     if not protocol_matches_type(protocol, requested):
         raise AIGatewayError(
-            f"protocol_capability_mismatch: {protocol} 不属于 {requested} 能力族；"
+            f"protocol_capability_mismatch: {protocol} 不支持 {requested} 能力；"
             "不发起调用"
         )
-    if protocol == "custom_openai":
-        cls = _CUSTOM_OPENAI_BY_CAPABILITY.get(requested)
+    if protocol == "openai_compat":
+        cls = _OPENAI_COMPAT_BY_CAPABILITY.get(requested)
         if cls is None:
             raise AIGatewayError(
-                f"protocol_capability_mismatch: custom_openai 无法服务 {requested} 能力")
+                f"protocol_capability_mismatch: openai_compat 无法服务 {requested} 能力")
     else:
         cls = PROTOCOL_ADAPTERS.get(protocol)
     if cls is None:

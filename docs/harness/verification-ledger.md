@@ -30,5 +30,6 @@
 | 真实上游 OpenAI Videos（multipart 创建、轮询、`/content` 下载） | 未验证 | 仅 fake multipart/poll（`test_protocol_adapters.py`）；真实 OpenAI Videos 兼容端点未调用 | shared 真实供应商凭证 | 仓库属主 | 2026-12-20 |
 | 真实上游 Gemini generateContent（含工具 schema 清洗后调用） | 未验证 | 仅 fake 端点（`test_protocol_adapters.py`）；真实 Gemini API 未调用 | shared 真实供应商凭证 | 仓库属主 | 2026-12-20 |
 | 协议探测真实上游（OpenAI/Anthropic/Gemini：无效 key 400 形态、OpenRouter 402、目录分页） | 未验证 | 仅 fake 端点（`test_protocol_probe.py` 28 tests）；未对真实上游探测 | shared + 真实 key（OpenAI/Anthropic/Gemini/OpenRouter） | 仓库属主 | 2026-12-20 |
-| OpenRouter TTS `/audio/speech/models` 实时发现（voice→voice_id、response_format） | 未验证 | 仅 fake 目录（`test_model_discovery.py`）；真实 OpenRouter TTS 目录未拉取 | shared 真实 OpenRouter 凭证 | 仓库属主 | 2026-12-20 |
-| PCM→WAV 封装经真实 ffprobe 校验 | 模拟验证 | `test_model_parameters.py` 用 Python `wave` 校验 RIFF/采样率；未跑 ffprobe | 本机 Python wave / 未跑 ffprobe | 仓库属主 | 2026-12-20 |
+| OpenRouter TTS `/audio/speech/models` 实时发现（voice→voice_id、response_format） | 已验证 | 2026-12-07 真实调用：`GET https://openrouter.ai/api/v1/audio/speech/models` → 200，44 个 TTS 模型，`heygen/heygen-voice-1-turbo` voice 枚举 24 值、`response_format=pcm` 映射正确；导入 + 真实合成（`:free` 变体，输出 RIFF WAV 81,774 字节） | local + 真实 OpenRouter 凭证（provider #5） | 仓库属主 | — |
+| PCM→WAV 封装经真实 ffprobe 校验 | 已验证 | 2026-12-07 ffprobe 9.0.2：`openai_compat` → OpenRouter `heygen-voice-1-turbo:free` 真实合成，输出 `RIFF`，`format=wav`、`pcm_s16le`、24000 Hz、mono、16 bit、6.729s、323,036 字节；适配器自估 duration=3.75s（低于实际，计费用量重估另案） | 本机 ffprobe + 真实 OpenRouter 凭证（provider #5） | 仓库属主 | — |
+| 并发限流租约原子性（Redis WATCH/MULTI） | 模拟验证 | 2026-12-07 `test_redis_store.py`：fakeredis 20 线程 × `max_concurrent=3` → 恰好 3 成功；MemoryStore 进程内锁同契约；未对真实 Redis 多进程并发验证 | fakeredis + 本机线程 | 仓库属主 | 2026-12-20 |

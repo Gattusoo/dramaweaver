@@ -2,35 +2,35 @@
 
 ### Requirement: AIProvider 供应商实体
 
-系统 SHALL 支持 AIProvider 实体作为**连接与凭证目录**，记录 name（供应商名称）、provider_type（LLM / TTS / IMAGE / VIDEO，仅作为默认能力/展示提示）、api_protocol（调用协议标识，空表示按请求能力取默认）、protocol_config（JSON，可空，仅 `custom_openai` 的路径覆盖）、adapter_type（**兼容字段，已弃用**，旧厂商别名只读解析到协议）、base_url（API 地址）、api_key_encrypted（平台 Key，可选）、visibility（platform / custom）、is_active、priority、rate_limit、timeout_seconds、retry_count。同一 provider_type 下允许多个 provider 存在，通过 priority 排序形成全局降级链。
+系统 SHALL 支持 AIProvider 实体作为**连接与凭证目录**，记录 name（供应商名称）、provider_type（LLM / TTS / IMAGE / VIDEO，仅作为默认能力/展示提示）、api_protocol（调用协议标识，五类协议家族实现键；空表示按请求能力取默认）、protocol_config（JSON，可空，仅 `openai_compat` 的路径覆盖）、adapter_type（**兼容字段，已弃用**，可写但归一为 `api_protocol`，旧厂商别名按别名解析）、base_url（API 地址）、api_key_encrypted（平台 Key，可选）、visibility（platform / custom）、is_active、priority、rate_limit、timeout_seconds、retry_count。同一 provider_type 下允许多个 provider 存在，通过 priority 排序形成全局降级链。
 
-协议是**线协议**而非厂商：`openai_chat` / `openai_responses` / `anthropic_messages` / `gemini_generate` / `openai_images` / `openai_audio_speech` / `openai_videos` / `comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`。同一协议 SHALL 服务多个厂商；新增 OpenAI 兼容厂商 SHALL NOT 要求新增协议实现或厂商专属别名。`api_protocol` 与 `adapter_type` 同时提交且归一后不一致时 SHALL 返回 400 `protocol_conflict`。`adapter_type` 的既有厂商值（openai/deepseek/qwen/gemini/claude/.../custom_openai、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 继续可读并按别名解析，不要求数据迁移；旧 `gemini` 归一为 `openai_chat`，原生 Gemini 需显式 `gemini_generate`。
+协议是**API 家族**而非厂商，且与能力 `model_type` 正交：五类家族为 `openai_compat`（服务 LLM / IMAGE / TTS / VIDEO，路径可经 `protocol_config` 覆盖）、`openai_responses`、`anthropic_messages`、`gemini_generate`（三者仅 LLM）与 `custom`（厂商专有单能力实现：`comfyui_workflow` / `bfl_async` / `azure_speech` / `cosyvoice_http` / `edge_speech` / `minimax_t2a` / `kling_async` / `hailuo_async`）。同一协议家族 SHALL 服务多个厂商；新增 OpenAI 兼容厂商 SHALL NOT 要求新增协议实现或厂商专属别名。`api_protocol` 与 `adapter_type` 同时提交且归一后不一致时 SHALL 返回 400 `protocol_conflict`。`adapter_type` 的既有厂商值（openai/deepseek/qwen/gemini/claude/.../custom_openai、dall_e/seedream/jimeng、openai_tts/volcengine_doubao、kling/hailuo 等）SHALL 继续可读可写并按别名归一解析，不要求数据迁移；旧按能力协议名（`openai_chat` / `openai_images` / `openai_audio_speech` / `openai_videos` / `custom_openai`）SHALL 归一为 `openai_compat`，旧 `gemini` 归一为 `openai_compat`，原生 Gemini 需显式 `gemini_generate`。`custom` 是家族分组键，SHALL NOT 作为可写 `api_protocol` 值。
 
 平台供应商（visibility=platform）SHALL 仅由平台管理员配置，可携带平台 Key，可经白名单指向内网。自定义供应商（visibility=custom）SHALL 由已认证用户创建，SHALL NOT 携带平台 Key，SHALL 仅接受公网 HTTPS。用户自带 Key SHALL 存储于用户凭证表，SHALL NOT 存入本目录。
 
 #### Scenario: 创建 LLM 供应商
 
-- **WHEN** 管理员创建 AIProvider name="DeepSeek"、provider_type=LLM、api_protocol="openai_chat"、base_url="https://api.deepseek.com"、priority=1、visibility=platform
+- **WHEN** 管理员创建 AIProvider name="DeepSeek"、provider_type=LLM、api_protocol="openai_compat"、base_url="https://api.deepseek.com"、priority=1、visibility=platform
 - **THEN** AIProvider 记录创建成功，is_active 初始为 true，api_key_encrypted 加密存储平台 Key
 
 #### Scenario: 同一协议服务多个厂商
 
-- **WHEN** 管理员分别创建 DeepSeek、Qwen、OpenRouter 三个 provider，均配置 api_protocol="openai_chat"
-- **THEN** 三者共用同一个协议实现；新增同类厂商只需创建 provider 与模型，不新增适配器代码
+- **WHEN** 管理员分别创建 DeepSeek、Qwen、OpenRouter 三个 provider，均配置 api_protocol="openai_compat"
+- **THEN** 三者共用同一个协议家族实现；新增同类厂商只需创建 provider 与模型，不新增适配器代码
 
 #### Scenario: 旧 adapter_type 兼容
 
 - **WHEN** 存量 provider 的 adapter_type="deepseek" 且 api_protocol 为空
-- **THEN** 解析层把 adapter_type 归一为 `openai_chat`，调用与发现行为不变；读取仍回显原 adapter_type
+- **THEN** 解析层把 adapter_type 归一为 `openai_compat`，调用与发现行为不变；读取仍回显原 adapter_type
 
 #### Scenario: 协议冲突被拒
 
-- **WHEN** 请求同时提交 api_protocol="openai_responses" 与 adapter_type="deepseek"（归一为 openai_chat）
+- **WHEN** 请求同时提交 api_protocol="openai_responses" 与 adapter_type="deepseek"（归一为 openai_compat）
 - **THEN** 返回 400 `protocol_conflict`，不写入
 
-#### Scenario: custom_openai 路径覆盖
+#### Scenario: openai_compat 路径覆盖
 
-- **WHEN** provider.api_protocol="custom_openai"、protocol_config={"chat_path":"/custom/chat","models_path":"/custom/models"}
+- **WHEN** provider.api_protocol="openai_compat"（或存量别名 `custom_openai`）、protocol_config={"chat_path":"/custom/chat","models_path":"/custom/models"}
 - **THEN** 调用使用这些相对路径拼接到 base_url；未配置的路径使用协议默认；`..`、`://` 或查询串返回 400
 
 #### Scenario: 同类型多供应商降级排序
@@ -40,7 +40,7 @@
 
 #### Scenario: 用户创建自定义供应商
 
-- **WHEN** 普通用户创建 visibility=custom、api_protocol="openai_chat"、base_url 为公网 HTTPS 的供应商
+- **WHEN** 普通用户创建 visibility=custom、api_protocol="openai_compat"、base_url 为公网 HTTPS 的供应商
 - **THEN** 目录行创建成功，不携带平台 Key，仅创建者本人与平台管理员可见其配置
 
 #### Scenario: 内网服务仅平台管理员可配
@@ -71,8 +71,8 @@
 
 #### Scenario: 模型级协议覆盖
 
-- **WHEN** provider.api_protocol="openai_chat"，某 IMAGE 模型 api_protocol="openai_images"、TTS 模型 api_protocol="openai_audio_speech"
-- **THEN** 各模型调用使用自己的协议；未覆盖的模型继续继承 provider 默认协议
+- **WHEN** provider.api_protocol="openai_compat"，其下 LLM/IMAGE/VIDEO 模型均继承默认，某 TTS 模型 api_protocol="edge_speech"（custom 实现）
+- **THEN** TTS 模型调用走 `edge_speech`，其余模型继续继承 `openai_compat`；协议与模型能力正交，无需为不同模态分别指定 `openai_compat`
 
 #### Scenario: 模型参数契约
 
@@ -147,7 +147,7 @@
 #### Scenario: 空降级链 fallback 全局
 
 - **WHEN** AgentConfig.llm_failover=null 且主模型调用失败
-- **THEN** 系统查询同 provider_type=LLM 的所有 active AIProvider 按 priority 排序，跳过已尝试的和熔断中的，选择下一个可用 provider
+- **THEN** 系统遍历所有 active AIProvider（不按 provider_type 过滤）并按 priority 排序，再按请求能力（`model_type`）过滤其模型；跳过已尝试的和熔断中的，选择下一个可用 provider
 
 #### Scenario: 全局 fallback 不选错类型模型
 

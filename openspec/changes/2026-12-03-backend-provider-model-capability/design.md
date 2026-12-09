@@ -3,6 +3,8 @@
 > 审查注记（2026-12-04）：本设计经三轮作者自审修正（探测认证头、Responses 参数名、路径注入、existing 兼容性、source 归一、quota/deep/截断语义）后，又经 fresh-eyes 独立审查（fresh agent，无编写上下文，含 7 行探测契约覆盖矩阵，矩阵无 gap），查出 5 个 blocking 并全部修复：B1 tasks 4.1 注册表补 `custom_openai`；B2 未保存探测白名单豁免补实现接缝 `safe_request(allow_whitelist=False)` + `invalid_probe_target` 校验；B3 请求预算改为按逻辑探测请求计（重定向跳不计入项数但消耗超时）；B4 新增「错误契约通道」requirement 统一错误形状（400 detail 前缀 + AIGatewayError 消息前缀）；B5 tasks 2.11 补 selection_required 行为收紧的既有测试回归。non-blocking 中 N1（示例 warning 悬空）、N2（目录非 200 分类）、N3（deep_model 回显规则）同步修正。修复后 spec 冻结，进入 P1+ 实施前不再开作者自审轮次。
 >
 > 复查注记（2026-12-05）：归档前复查由 spec-reviewer 完成（fresh-eyes），查出 5 个 blocking 已修复：B1 proposal.md 计数口径由 12/74 更正为 12/75（与 TASK-002 一致）；B2 tasks §7 前端契约按仓库边界迁移至 shortplayweb；B3 §6.3–6.6 门禁勾选明确标注为 P0 阶段验证，P1–P5 完成后需重跑；B4 错误契约通道文档化任务在 §5.4 与 §9.7 拆为错误码索引子任务；B5 `2026-12-03-backend-provider-model-metadata` proposal 补归档顺序声明。非阻塞 N1–N6（计数口径、URL 拼接收口、POST 200 测试、§3/§8 依赖、Videos 失败测试、重定向预算测试）记入 P1 启动前修订清单。
+>
+> 协议命名注记（2026-12-08）：按 D-034，协议已收敛为五类家族（`openai_compat` / `openai_responses` / `anthropic_messages` / `gemini_generate` / `custom`）；本设计下文出现的 `openai_chat` / `openai_images` / `openai_audio_speech` / `openai_videos` / `custom_openai` 均应按「旧别名（写入归一为 `openai_compat`）或线格式诊断标签」理解。契约以本 change 的 adapters/provider-management/data-model delta 与 MVP change 的 `ai-gateway/adapters` delta 为准。
 
 ## 1. 目标与边界
 
@@ -60,35 +62,34 @@ Protocol = 线协议（请求/响应/工具调用/音频容器格式）
 Model    = 协议下的 model_name + model_type + capabilities + 计价
 ```
 
-- 协议注册表 `PROTOCOLS`（按能力族）：
-  - LLM：`openai_chat`（/chat/completions）、`openai_responses`（/responses）、`anthropic_messages`（/v1/messages）、`gemini_generate`（/v1beta/models/{model}:generateContent）。
-  - IMAGE：`openai_images`（/images/generations）、`comfyui_workflow`、`bfl_async`。
-  - TTS：`openai_audio_speech`（/audio/speech）、`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`。
-  - VIDEO：`openai_videos`（/videos）、`kling_async`、`hailuo_async`。
-  - 兜底：`custom_openai`（可配置路径的 OpenAI 兼容协议，按请求能力映射到 chat/images/audio/videos/models 路径）。
+- 协议注册表 `PROTOCOLS`（五类协议家族；family 分组）：
+  - `openai_compat`：OpenAI 兼容家族，服务 LLM（/chat/completions）、IMAGE（/images/generations）、TTS（/audio/speech）、VIDEO（/videos）；路径可经 `protocol_config` 覆盖。
+  - `openai_responses`（/responses）、`anthropic_messages`（/v1/messages）、`gemini_generate`（/v1beta/models/{model}:generateContent）：仅 LLM。
+  - `custom`：厂商专有单能力实现：`comfyui_workflow`、`bfl_async`（IMAGE）；`azure_speech`、`cosyvoice_http`、`edge_speech`、`minimax_t2a`（TTS）；`kling_async`、`hailuo_async`（VIDEO）。
+  - 旧按能力协议名与旧厂商名仅作写入别名归一为五类实现键；`custom` 是家族分组键，不可写。
 - `AIProvider.api_protocol` 为默认协议，`AIModel.api_protocol` 为模型级覆盖（聚合供应商必需）；解析顺序：
   1. `model.api_protocol`
   2. `provider.api_protocol`
   3. 兼容旧 `provider.adapter_type` 别名
-  4. 按请求能力默认（LLM→`openai_chat`，IMAGE→`openai_images`，TTS→`cosyvoice_http`，VIDEO→`kling_async`，与现状一致）
-- 协议必须属于请求能力族；不匹配抛 `protocol_capability_mismatch`，不发起调用。
-- `custom_openai` 的路径覆盖存于 `AIProvider.protocol_config`（JSON）：
+  4. 按请求能力默认（LLM/IMAGE/TTS/VIDEO 均为 `openai_compat`，按 `model_type` 分派端点）
+- 协议必须支持请求能力；不匹配抛 `protocol_capability_mismatch`，不发起调用。
+- `openai_compat` 的路径覆盖存于 `AIProvider.protocol_config`（JSON）：
   - 允许键：`models_path` / `chat_path` / `images_path` / `audio_path` / `videos_path`；值必须是 `/` 开头的相对路径（不得含 `://`、字面或百分号编码的 `..`、`?`、`#`、`\`；校验前先 `unquote` 并归一化，拼接后 path 必须仍以配置路径开头）。
-  - 未配置时使用协议默认路径；`custom_openai` 的线格式仍须 OpenAI 兼容，不支持任意请求体/脚本映射。
+  - 未配置时使用协议默认路径；`openai_compat` 的线格式仍须 OpenAI 兼容，不支持任意请求体/脚本映射。
   - 路径只拼接到已通过 SSRF 校验的 `base_url`；不得用配置覆盖 host/scheme。
-- 标准协议都不匹配时，`custom_openai` 是**手动兜底**；完全专有 wire format 需代码实现新协议（另立 change）。
-- 旧 `adapter_type="custom_openai"` 归一为新 `custom_openai` 协议：`protocol_config` 为空时默认路径与旧 OpenAI 兼容行为一致；显式 `api_protocol="custom_openai"` 与旧值并存不构成 `protocol_conflict`。
+- 标准协议都不匹配时，`openai_compat`（旧 `custom_openai` 别名）是**手动兜底**；完全专有 wire format 需在 `custom` 家族实现新协议（另立 change）。
+- 旧 `adapter_type="custom_openai"` 归一为 `openai_compat`：`protocol_config` 为空时默认路径与旧 OpenAI 兼容行为一致；显式 `api_protocol="custom_openai"` 为写入别名，同样归一，不构成 `protocol_conflict`。
 - 兼容别名（旧客户端可写，归一为协议；只保留既有别名，不新增）：
 
 | 旧 `adapter_type` | 协议 |
 |---|---|
-| openai / deepseek / qwen / sensenova / zhipu / kimi / moonshot / wenxin / doubao / hunyuan / minimax / gemini / ollama / siliconflow / openrouter / groq | `openai_chat` |
-| custom_openai（旧别名） | `custom_openai`（默认路径，行为与旧 OpenAI 兼容一致） |
+| openai / deepseek / qwen / sensenova / zhipu / kimi / moonshot / wenxin / doubao / hunyuan / minimax / gemini / ollama / siliconflow / openrouter / groq | `openai_compat` |
+| custom_openai（旧别名） | `openai_compat`（默认路径，行为与旧 OpenAI 兼容一致） |
 | claude | `anthropic_messages` |
-| dall_e / seedream / jimeng / custom_openai_image | `openai_images` |
+| dall_e / seedream / jimeng / custom_openai_image | `openai_compat` |
 | sd_comfyui / comfyui | `comfyui_workflow` |
 | flux | `bfl_async` |
-| openai_tts / volcengine_doubao / custom_openai_tts | `openai_audio_speech` |
+| openai_tts / volcengine_doubao / custom_openai_tts | `openai_compat` |
 | azure_tts | `azure_speech` |
 | cosyvoice | `cosyvoice_http` |
 | edge_tts / edge | `edge_speech` |
@@ -97,12 +98,12 @@ Model    = 协议下的 model_name + model_type + capabilities + 计价
 | hailuo | `hailuo_async` |
 
 - 新增 OpenAI 兼容厂商（DeepSeek/Qwen/OpenRouter/Agnes/自定义端点）SHALL 只需 provider + model 两行数据，不新增代码。
-- 聚合供应商同一 `base_url` 下：LLM 用 `openai_chat`（或 `openai_responses`/`anthropic_messages`/`gemini_generate`）、TTS 用 `openai_audio_speech`、图像用 `openai_images`、视频用 `openai_videos`，由 `AIModel.api_protocol` 指定；provider 默认协议只作为未覆盖时的兜底。
+- 聚合供应商同一 `base_url` 下：LLM / IMAGE / TTS / VIDEO 默认均用 `openai_compat`（按 `model_type` 分派端点），需要时由 `AIModel.api_protocol` 覆盖为 `openai_responses`/`anthropic_messages`/`gemini_generate` 或 `custom` 实现；provider 默认协议只作为未覆盖时的兜底。
 - Gemini generateContent 适配器：
   - 请求：`contents`（内部消息 → role user/model + parts；tool_result → functionResponse）、`systemInstruction`、`generationConfig`（`temperature`、`topP`←`top_p`、`maxOutputTokens`←`max_tokens`、`responseMimeType`←`response_format=json_object`）、`tools.functionDeclarations`；`parameters` 须按 Gemini OpenAPI Schema 子集清洗（剥离 `$schema`/`$ref`/`additionalProperties`/`anyOf` 等不支持关键字，项目内置工具即含 `additionalProperties`），无法表达时记警告并降级，不原样透传；API Key 走 `x-goog-api-key` 头，不放 URL 查询串。
   - 响应：拼接 `candidates[].content.parts[].text`；`functionCall` 转内部 `tool_use`；`finishReason=MAX_TOKENS` → `stop_reason=max_tokens`；`usageMetadata.promptTokenCount/candidatesTokenCount` → 统一 usage。
   - 路径：`POST /v1beta/models/{model}:generateContent`；`base_url` 已含 `/v1beta` 时由 resolver 去重，不重复拼接。`{model}` 在拼入路径前 SHALL 经共用 `validate_model_name_for_path`（`^[A-Za-z0-9._-]+$`，长度 ≤128，拒绝 `.`/`..`）；不合法时抛 `invalid_model_name`，不发起请求。
-  - 旧 `adapter_type="gemini"` 保持 `openai_chat`（既有 OpenAI 兼容端点）；原生 Gemini 只在显式 `api_protocol="gemini_generate"` 时使用。
+  - 旧 `adapter_type="gemini"` 保持 `openai_compat`（既有 OpenAI 兼容端点）；原生 Gemini 只在显式 `api_protocol="gemini_generate"` 时使用。
 - OpenAI Responses 适配器：
   - 请求：`input`（由内部 content-block 消息转换；user→input_text/input_image，assistant 文本→output_text，tool_use→function_call，tool_result→function_call_output）、`instructions`（system）、`max_output_tokens`（规范名 `max_tokens`）、`text.format`（规范名 `response_format`）、`tools`、`temperature`、`top_p`。
   - 响应：优先 `output_text`，否则拼接 `output[].content[].type=output_text`；`function_call` 项转 `tool_use` block；`usage.input_tokens/output_tokens`；`status=incomplete` 且 `incomplete_details.reason=max_output_tokens` → `stop_reason=max_tokens`。
@@ -129,7 +130,7 @@ Model    = 协议下的 model_name + model_type + capabilities + 计价
   "model_name": "agnes-image-2.1-flash",
   "display_name": "agnes-image-2.1-flash",
   "suggested_model_type": "IMAGE",
-  "suggested_protocol": "openai_images",
+  "suggested_protocol": "openai_compat",
   "model_type_source": "name_heuristic",
   "confidence": "low",
   "capabilities": {},
@@ -154,9 +155,9 @@ Model    = 协议下的 model_name + model_type + capabilities + 计价
 POST /api/ai-gateway/providers/{id}/models/import/
 {
   "models": [
-    {"model_name": "agnes-2.5-flash", "model_type": "LLM", "api_protocol": "openai_chat"},
-    {"model_name": "agnes-image-2.1-flash", "model_type": "IMAGE", "api_protocol": "openai_images"},
-    {"model_name": "heygen-voice-1-turbo", "model_type": "TTS", "api_protocol": "openai_audio_speech"}
+    {"model_name": "agnes-2.5-flash", "model_type": "LLM", "api_protocol": "openai_compat"},
+    {"model_name": "agnes-image-2.1-flash", "model_type": "IMAGE", "api_protocol": "openai_compat"},
+    {"model_name": "heygen-voice-1-turbo", "model_type": "TTS", "api_protocol": "openai_compat"}
   ]
 }
 ```
@@ -223,7 +224,7 @@ POST /api/ai-gateway/providers/{id}/models/import/
   ```
   报告：`model_type` 与 `provider_type` 不一致、重复 `(provider, model_name)`、被引用的模型、非法协议（含旧别名无法归一的）、未知类型的模型。只读，不写库。
 - 现有 Agnes 数据处置（操作建议，不在代码中自动执行）：
-  - 将真实图像/视频模型 PATCH 为对应 `model_type`，并设置模型级 `api_protocol`（如 `openai_images` / `kling_async`）；
+  - 将真实图像/视频模型 PATCH 为对应 `model_type`，并设置模型级 `api_protocol`（如 `openai_compat` / `kling_async`）；
   - 无法确认能力或已不存在的模型（如 `m`）批量 `disable` 或删除；
   - 重新执行 provider test，确认选中期望模型与协议。
 - 不支持自动改类型：名称/元数据不足以可靠判断，错误自动迁移会造成新的静默错误。
@@ -277,16 +278,16 @@ POST /api/ai-gateway/providers/{id}/models/import/
 
 | 协议 | 发现来源 | 映射 |
 |---|---|---|
-| `openai_chat` / `openai_responses` | `GET {base_url}/models` | `supported_parameters[]` → `fields[name]={type:any}`；`tools` → `supports_tools=true`；`architecture.input_modalities` 含 image → `supports_vision=true`；`context_length` / `top_provider.max_completion_tokens` → `limits` |
+| `openai_compat`（LLM，诊断标签 `openai_chat`）/ `openai_responses` | `GET {base_url}/models` | `supported_parameters[]` → `fields[name]={type:any}`；`tools` → `supports_tools=true`；`architecture.input_modalities` 含 image → `supports_vision=true`；`context_length` / `top_provider.max_completion_tokens` → `limits` |
 | `anthropic_messages` | `GET {base_url}/v1/models` | 无参数元数据 → 无 `parameters`（旧行为） |
 | `gemini_generate` | `GET {base_url}/v1beta/models` | `models[].name` 去 `models/` 前缀；`displayName`/`inputTokenLimit`/`outputTokenLimit`/`supportedGenerationMethods`；`inputTokenLimit`→`limits.context_window`、`outputTokenLimit`→`limits.max_output_tokens`；无 `supported_parameters` 时不猜 |
-| `openai_audio_speech` | OpenRouter 主机：`GET {base_url}/audio/speech/models`；否则静态 | `output_modalities[].supported_parameters` → `fields`；`voice`→`voice_id`；`input_modalities` 原样 |
-| `openai_images` | 静态目录 | 按模型声明 `size/n/quality/style/response_format` |
+| `openai_compat`（TTS） | OpenRouter 主机：`GET {base_url}/audio/speech/models`；否则静态 | `output_modalities[].supported_parameters` → `fields`；`voice`→`voice_id`；`input_modalities` 原样 |
+| `openai_compat`（IMAGE） | 静态目录 | 按模型声明 `size/n/quality/style/response_format` |
 | 其他专有协议 | 静态目录 | 按适配器实际消费字段声明 |
 
-- TTS live 仅当 `api_protocol=openai_audio_speech` 且 base_url host 为 `openrouter.ai` 时尝试；404/解析失败回退静态，不影响整体发现。
+- TTS live 仅当生效协议为 `openai_compat`（TTS 能力）且 base_url host 为 `openrouter.ai` 时尝试；404/解析失败回退静态，不影响整体发现。
 - 目录分页：Anthropic `/v1/models`（`has_more`/`last_id`）与 Gemini `/v1beta/models`（`pageToken`/`nextPageToken`）按上游游标翻页，每目录最多 4 页、总量 ≤`_LIVE_MODELS_CAP`（200）；截断时发现响应标 `models_truncated=true`（任一目录存在未读取的下一页或达到 200 条上限；恰好 200 且无下一页为 false），不静默丢模型。Anthropic 目录请求必须带 `x-api-key` 与 `anthropic-version: 2023-06-01`（与现有 `_live_claude_models` 一致）。
-- `base_url` 版本段约定与适配器一致：`openai_chat` / `openai_responses` / `openai_images` / `openai_audio_speech` / `openai_videos` 的 base_url 含版本段（如 `.../v1`）；`anthropic_messages` 的 base_url 为 host 根，适配器/发现拼 `/v1/...`；`gemini_generate` 的 base_url 已以 `/v1beta` 结尾时去重。**适配器、发现与探测** SHALL 共用同一个 `join_api_url(base, protocol, path)` helper（含 Claude 适配器），禁止各自字符串拼接；探测对已保存 provider 使用同一归一，避免"探测通过、运行失败"。
+- `base_url` 版本段约定与适配器一致：`openai_compat`（LLM/IMAGE/TTS/VIDEO）与 `openai_responses` 的 base_url 含版本段（如 `.../v1`）；`anthropic_messages` 的 base_url 为 host 根，适配器/发现拼 `/v1/...`；`gemini_generate` 的 base_url 已以 `/v1beta` 结尾时去重。**适配器、发现与探测** SHALL 共用同一个 `join_api_url(base, protocol, path)` helper（含 Claude 适配器），禁止各自字符串拼接；探测对已保存 provider 使用同一归一，避免"探测通过、运行失败"。
 - 静态目录按协议分组；未知/自定义模型保持无契约（legacy），不按名称猜。
 - 发现结果 `models[]` 携带 `capabilities.parameters`；导入原样落库，已存在模型不覆盖（重新发现不破坏人工修正）。
 - ComfyUI `/object_info` 工作流参数发现不在本变更（P4 非目标），需要时另立 change。
@@ -374,11 +375,11 @@ POST /api/ai-gateway/providers/{id}/models/import/
   ],
   "models": [
     {"model_name": "gemini-2.5-flash", "suggested_model_type": "LLM", "suggested_protocol": "gemini_generate", "model_type_source": "upstream_metadata", "confidence": "high", "capabilities": {}},
-    {"model_name": "agnes-2.5-flash", "suggested_model_type": "LLM", "suggested_protocol": "openai_chat", "model_type_source": "name_heuristic", "confidence": "low", "capabilities": {}}
+    {"model_name": "agnes-2.5-flash", "suggested_model_type": "LLM", "suggested_protocol": "openai_compat", "model_type_source": "name_heuristic", "confidence": "low", "capabilities": {}}
   ],
   "models_source": ["openai_catalog", "gemini_catalog"],
   "models_truncated": false,
-  "recommendation": "openai_chat+gemini_generate | custom_openai | manual",
+  "recommendation": "openai_compat+gemini_generate | openai_compat | manual",
   "recommendation_limited": [],
   "warnings": ["probe_no_generative_model"]
 }
@@ -393,7 +394,7 @@ deep=true 时每项追加（仅实际执行的协议）：
 - `models_source` 为数组，元素取值 `openai_catalog`（`/models`）/ `v1_catalog`（`/v1/models`）/ `gemini_catalog`（`/v1beta/models`），按命中目录去重列出（可能为空数组）；`v1_catalog` 仅作 Anthropic 目录，OpenAI 兼容目录由带版本段的 base 通过 `/models`（Bearer）获取，不复用 `/v1/models` 作为 OpenAI 证据。`models_truncated` 为 true 当且仅当任一目录存在未读取的下一页（上游游标非空）或达到 200 条总量上限；恰好 200 条且上游已无下一页时为 false；多目录取并集。
 - Gemini 目录 200 但无含 `generateContent` 的模型时，gemini_generate 仍为 `compatible`（协议存在）并附 `warnings:["probe_no_generative_model"]`；该目录不产生可生成建议。
 - 探测结果**只读**：不更新 provider/api_protocol、不创建 AIModel、不覆盖已有配置；导入仍走显式 `models`。
-- 全部不匹配：`recommendation="custom_openai"`（若 `/models` 有 OpenAI 形状数据）或 `manual`；前端引导手动选 `custom_openai`/填模型，不自动创建。
+- 全部不匹配：`recommendation="openai_compat"`（若 `/models` 有 OpenAI 形状数据；旧 `custom_openai` 别名）或 `manual`；前端引导手动选 `openai_compat` 实现/填模型，不自动创建。
 - 安全：未保存探测的 `api_key` 仅用于请求头；错误响应体不回显；审计只记 provider/base_url/协议状态，不记 key；未保存探测不受 `SAFE_FETCH_ALLOWED_HOSTS` 白名单豁免。
 
 **与已有 discovery 的关系**
@@ -411,8 +412,8 @@ deep=true 时每项追加（仅实际执行的协议）：
 | 配置 | 四个槽位 + failover + assistant 类型错误 400；PATCH 只校验提交字段；正确类型通过 |
 | 生命周期 | 唯一约束；被引用删除 409 带 references；批量 enable/disable/delete；未引用可删 |
 | 协议 | 同一协议服务多个厂商；model 协议覆盖优先于 provider；旧 adapter_type 别名归一；协议与能力不匹配报错；聚合 provider 同 base_url 多协议 |
-| 协议探测 | 四种 LLM 协议（openai_chat/openai_responses/anthropic_messages/gemini_generate）假端点返回 400/200/404/401/402；compatible/auth_required/quota_limited/not_found 判定；Gemini 400 `API_KEY_INVALID`；`/v1/models` 不单独证明 Anthropic；目录认证头（`/models` Bearer、`/v1/models` x-api-key + anthropic-version）；base_url 版本段归一与分页截断；deep 过滤、`deep_model` 覆盖与跳过状态（Responses 用 `max_output_tokens`）、非法 `deep_model` 400；`recommendation_limited`/`models_source` 数组；`probe_no_generative_model`；`base_url_may_miss_version`；总请求数/超时上限；浅探测零生成零计费；未保存探测不落 key、不绕 SSRF 白名单；403/401；全不匹配 recommend custom/manual |
-| custom_openai | 路径覆盖合法/非法（`..`/`://`/`#`/`\`/百分号编码）；默认路径回退；仅 OpenAI 线格式 |
+| 协议探测 | 四种 LLM 线格式（诊断标签 openai_chat/openai_responses/anthropic_messages/gemini_generate）假端点返回 400/200/404/401/402；compatible/auth_required/quota_limited/not_found 判定；Gemini 400 `API_KEY_INVALID`；`/v1/models` 不单独证明 Anthropic；目录认证头（`/models` Bearer、`/v1/models` x-api-key + anthropic-version）；base_url 版本段归一与分页截断；deep 过滤、`deep_model` 覆盖与跳过状态（Responses 用 `max_output_tokens`）、非法 `deep_model` 400；`recommendation_limited`/`models_source` 数组；`probe_no_generative_model`；`base_url_may_miss_version`；`use_deep_probe`；总请求数/超时上限；浅探测零生成零计费；未保存探测不落 key、不绕 SSRF 白名单；403/401；全不匹配 recommend openai_compat/manual |
+| openai_compat 路径覆盖（旧 custom_openai 别名） | 路径覆盖合法/非法（`..`/`://`/`#`/`\`/百分号编码）；默认路径回退；仅 OpenAI 线格式 |
 | OpenAI Responses | generate 解析 output_text/usage；chat 工具调用映射；`max_tokens→max_output_tokens`、`response_format→text.format`；错误 envelope |
 | Gemini generateContent | 请求 contents/systemInstruction/generationConfig 映射；functionCall/tool_use；usageMetadata；finishReason；工具 schema 清洗；错误 envelope |
 | OpenAI Videos | 创建 multipart `seconds`/`size`（映射表含 9:16→720x1280 等；未知比例不下发）/`input_reference` 文件映射；轮询 completed/failed；content 下载；未声明参数不猜 |
@@ -431,5 +432,5 @@ deep=true 时每项追加（仅实际执行的协议）：
 3. P2：唯一约束/迁移 + 删除保护 + 批量端点 + 审计命令。
 4. P3：协议注册表 + `api_protocol`/`protocol_config` 字段/别名 + OpenAI Responses/Videos/Gemini + provider test model_id + 多模态/多协议验证。
 5. P4：参数契约（发现映射/静态目录）+ 运行时协商 + PCM 归一 + 纵向 smoke。
-6. P5：四种 LLM 协议探测（已保存/未保存）+ 模型目录合并 + custom_openai 兜底 + 零计费/安全测试。
+6. P5：四种 LLM 线格式探测（已保存/未保存）+ 模型目录合并 + `openai_compat` 兜底 + 零计费/安全测试。
 7. 文档、全量回归、门禁。

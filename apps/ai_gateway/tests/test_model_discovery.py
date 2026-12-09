@@ -180,6 +180,7 @@ class FetchProviderModelsTests(SimpleTestCase):
         self.assertEqual(result["models"][0]["capabilities"]["context_window"], 200000)
 
     def test_non_llm_static(self):
+        # custom 家族实现（flux/kling/minimax_tts）无标准目录端点，保持静态清单。
         for adapter_type in ("flux", "kling", "minimax_tts"):
             provider = AIProvider(adapter_type=adapter_type,
                                   provider_type={"flux": "IMAGE", "kling": "VIDEO",
@@ -191,11 +192,225 @@ class FetchProviderModelsTests(SimpleTestCase):
             for m in result["models"]:
                 self.assertEqual(m["model_type"], provider.provider_type)
 
-    def test_unknown_adapter_type_empty(self):
+    def test_openai_compat_image_provider_lives(self):
+        # openai_compat 家族不按 provider_type 限制实时拉取：IMAGE 供应商
+        # 同样 GET /models，类型按建议三档（此处为名称启发式 low）。
+        provider = AIProvider(adapter_type="openai", provider_type="IMAGE",
+                              base_url="https://agg.example/v1", api_key_encrypted="k")
+
+        def handler(request):
+            assert request.url.path == "/v1/models"
+            return _json_response({"data": [
+                {"id": "agg-image-2.0"},
+                {"id": "agg-video-2.5"},
+                {"id": "agg-2.5-flash"},
+            ]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        rows = {m["model_name"]: m for m in result["models"]}
+        self.assertEqual(rows["agg-image-2.0"]["suggested_model_type"], "IMAGE")
+        self.assertEqual(rows["agg-image-2.0"]["model_type_source"], "name_heuristic")
+        self.assertEqual(rows["agg-image-2.0"]["confidence"], "low")
+        self.assertEqual(rows["agg-image-2.0"]["suggested_protocol"], "openai_compat")
+        self.assertEqual(rows["agg-video-2.5"]["suggested_model_type"], "VIDEO")
+        self.assertIsNone(rows["agg-2.5-flash"]["suggested_model_type"])
+        self.assertEqual(rows["agg-2.5-flash"]["model_type_source"], "unknown")
+
+    def test_openai_compat_video_provider_live_failure_falls_back(self):
+        # VIDEO 供应商实时拉取失败同样回退静态清单（openai_videos 静态为空）。
+        provider = AIProvider(adapter_type="openai", provider_type="VIDEO",
+                              base_url="https://agg.example/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return httpx.Response(404, request=request)
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "static")
+        self.assertEqual(result["models"], [])
+        # Scenario 的 WHEN 是「GET /models 返回 404」：必须证明确实尝试过实时拉取。
+        self.assertEqual(paths, ["/v1/models"])
+
+    def test_openai_compat_video_provider_static_when_custom(self):
+        # 显式配置 custom 家族实现的供应商不走实时拉取。
+        provider = AIProvider(adapter_type="kling", provider_type="VIDEO",
+                              api_protocol="kling_async",
+                              base_url="https://agg.example/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"data": [{"id": "should-not-be-requested"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "static")
+        self.assertEqual(result["models"][0]["suggested_protocol"], "kling_async")
+        # AND 不发起 /models 请求。
+        self.assertEqual(paths, [])
+
+    def test_openai_compat_models_path_override(self):
+        # openai_compat 的实时目录路径可用 protocol_config.models_path 覆盖。
+        provider = AIProvider(adapter_type="custom_openai", provider_type="IMAGE",
+                              api_protocol="openai_compat",
+                              protocol_config={"models_path": "/custom/models"},
+                              base_url="https://agg.example/v1", api_key_encrypted="k")
+
+        def handler(request):
+            assert request.url.path == "/v1/custom/models"
+            return _json_response({"data": [{"id": "agg-image-3"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        self.assertEqual(result["models"][0]["model_name"], "agg-image-3")
+
+    def test_live_openai_invalid_shape_falls_back_to_static(self):
+        # 200 但 data/models 均非数组 → 视为解析失败，回退静态而非 live 空列表。
+        provider = AIProvider(adapter_type="openai", provider_type="IMAGE",
+                              base_url="https://agg.example/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"data": {"unexpected": "shape"}})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "static")
+        self.assertIn("dall-e-3", [m["model_name"] for m in result["models"]])
+        self.assertEqual(paths, ["/v1/models"])
+
+    def test_openai_responses_ignores_legacy_models_path(self):
+        # models_path 仅 openai_compat 可用；历史/直写数据挂在 responses 上也不生效。
+        provider = AIProvider(adapter_type="openai", provider_type="LLM",
+                              api_protocol="openai_responses",
+                              protocol_config={"models_path": "/custom/models"},
+                              base_url="https://api.openai.com/v1", api_key_encrypted="k")
+
+        def handler(request):
+            assert request.url.path == "/v1/models"
+            return _json_response({"data": [{"id": "resp-model"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        self.assertEqual(result["models"][0]["model_name"], "resp-model")
+
+    def test_openrouter_tts_catalog_takes_priority(self):
+        # TTS + OpenRouter：特例目录（/audio/speech/models）优先于通用 /models。
+        provider = AIProvider(adapter_type="openrouter", provider_type="TTS",
+                              api_protocol="openai_compat",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.url.path.endswith("/audio/speech/models"):
+                return _json_response({"data": [
+                    {"id": "heygen/heygen-voice-1", "voices": []}]})
+            return _json_response({"data": [{"id": "some-llm"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        self.assertEqual(paths, ["/api/v1/audio/speech/models"])
+        self.assertEqual(result["models"][0]["model_name"],
+                         "heygen/heygen-voice-1")
+        self.assertEqual(result["models"][0]["suggested_model_type"], "TTS")
+
+    def test_openrouter_tts_failure_falls_back_to_generic_live(self):
+        # 特例目录失败（404）后仍走 openai_compat 通用 /models 路径。
+        provider = AIProvider(adapter_type="openrouter", provider_type="TTS",
+                              api_protocol="openai_compat",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.url.path.endswith("/audio/speech/models"):
+                return httpx.Response(404, request=request)
+            return _json_response({"data": [{"id": "generic-model"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        self.assertEqual(result["models"][0]["model_name"], "generic-model")
+        # 证明特例先被请求，失败后才回退通用路径。
+        self.assertEqual(paths, ["/api/v1/audio/speech/models", "/api/v1/models"])
+
+    def test_openrouter_tts_invalid_shape_falls_back_to_generic(self):
+        # 特例 200 但形状不可识别 → 不冒充 live 空列表，回退通用 /models。
+        provider = AIProvider(adapter_type="openrouter", provider_type="TTS",
+                              api_protocol="openai_compat",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.url.path.endswith("/audio/speech/models"):
+                return _json_response({"data": {"unexpected": "shape"}})
+            return _json_response({"data": [{"id": "generic-model"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        self.assertEqual(result["models"][0]["model_name"], "generic-model")
+        self.assertEqual(paths, ["/api/v1/audio/speech/models", "/api/v1/models"])
+
+    def test_openrouter_tts_both_catalogs_fail_falls_back_to_static(self):
+        # 特例与通用目录都失败 → 静态 openai_audio_speech 清单兜底。
+        provider = AIProvider(adapter_type="openrouter", provider_type="TTS",
+                              api_protocol="openai_compat",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return httpx.Response(404, request=request)
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "static")
+        names = [m["model_name"] for m in result["models"]]
+        self.assertIn("tts-1", names)
+        self.assertEqual(paths, ["/api/v1/audio/speech/models", "/api/v1/models"])
+
+    def test_openrouter_tts_unconfigured_protocol_uses_special_catalog(self):
+        # 协议未配置（解析为 openai_compat）的 TTS 供应商同样走特例目录。
+        provider = AIProvider(adapter_type="nope", provider_type="TTS",
+                              base_url="https://openrouter.ai/api/v1", api_key_encrypted="k")
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"data": [{"id": "tts-special-model"}]})
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "live")
+        self.assertEqual(result["models"][0]["model_name"], "tts-special-model")
+        self.assertEqual(paths, ["/api/v1/audio/speech/models"])
+
+    def test_unknown_adapter_type_defaults_to_openai_compat_static(self):
+        # 协议未配置按 openai_compat 尝试实时拉取；失败后按供应商类型回退静态清单。
         provider = AIProvider(adapter_type="nope", provider_type="IMAGE",
                               base_url="https://example.com", api_key_encrypted="k")
-        result = fetch_provider_models(provider)
-        self.assertEqual(result["models"], [])
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return httpx.Response(404, request=request)
+
+        with _CatalogClientPatcher(handler):
+            result = fetch_provider_models(provider)
+        self.assertEqual(result["source"], "static")
+        self.assertIn("dall-e-3", [m["model_name"] for m in result["models"]])
+        self.assertEqual(paths, ["/models"])
 
 
 class DiscoverySuggestionTests(SimpleTestCase):
@@ -231,15 +446,15 @@ class DiscoverySuggestionTests(SimpleTestCase):
         self.assertEqual(rows["text-model"]["suggested_model_type"], "LLM")
         self.assertEqual(rows["text-model"]["model_type_source"], "upstream_metadata")
         self.assertEqual(rows["text-model"]["confidence"], "high")
-        self.assertEqual(rows["text-model"]["suggested_protocol"], "openai_chat")
+        self.assertEqual(rows["text-model"]["suggested_protocol"], "openai_compat")
         self.assertTrue(rows["text-model"]["capabilities"]["supports_vision"])
 
         self.assertEqual(rows["image-model"]["suggested_model_type"], "IMAGE")
-        self.assertEqual(rows["image-model"]["suggested_protocol"], "openai_images")
+        self.assertEqual(rows["image-model"]["suggested_protocol"], "openai_compat")
         self.assertEqual(rows["video-model"]["suggested_model_type"], "VIDEO")
-        self.assertEqual(rows["video-model"]["suggested_protocol"], "openai_videos")
+        self.assertEqual(rows["video-model"]["suggested_protocol"], "openai_compat")
         self.assertEqual(rows["tts-model"]["suggested_model_type"], "TTS")
-        self.assertEqual(rows["tts-model"]["suggested_protocol"], "openai_audio_speech")
+        self.assertEqual(rows["tts-model"]["suggested_protocol"], "openai_compat")
 
         # 无法判断的模型保持 null，不静默填 LLM。
         for name in ("agnes-2.5-flash", "text-embedding-3-small"):
@@ -490,6 +705,27 @@ class ProviderModelsAPITests(APITestCase):
         resp = self.client.get("/api/ai-gateway/providers/99999/models/")
         self.assertEqual(resp.status_code, 404)
 
+    def test_models_endpoint_live_failure_returns_200_static(self):
+        # 端点级 fail-safe：openai_compat live 失败仍返回 200 + 静态清单。
+        provider = AIProvider.objects.create(
+            name="聚合图像", provider_type="IMAGE", adapter_type="openai",
+            base_url="https://agg.example/v1", api_key_encrypted="k", priority=1)
+        self.client.force_authenticate(self.admin)
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return httpx.Response(404, request=request)
+
+        with _CatalogClientPatcher(handler):
+            resp = self.client.get(
+                f"/api/ai-gateway/providers/{provider.pk}/models/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["source"], "static")
+        names = [m["model_name"] for m in resp.data["models"]]
+        self.assertIn("dall-e-3", names)
+        self.assertEqual(paths, ["/v1/models"])
+
     def test_requires_admin(self):
         provider = self._kling_provider()
         self.client.force_authenticate(self.nonadmin)
@@ -617,9 +853,9 @@ class ProviderModelsAPITests(APITestCase):
             provider=provider, model_name="agnes-tts-model").exists())
         rows = {m.model_name: m for m in AIModel.objects.filter(provider=provider)}
         self.assertEqual(rows["agnes-2.5-flash"].model_type, "LLM")
-        self.assertEqual(rows["agnes-2.5-flash"].api_protocol, "openai_chat")
+        self.assertEqual(rows["agnes-2.5-flash"].api_protocol, "openai_compat")
         self.assertEqual(rows["agnes-image-2.1-flash"].model_type, "IMAGE")
-        self.assertEqual(rows["agnes-image-2.1-flash"].api_protocol, "openai_images")
+        self.assertEqual(rows["agnes-image-2.1-flash"].api_protocol, "openai_compat")
 
     def test_import_explicit_inherits_provider_protocol(self):
         provider = AIProvider.objects.create(
@@ -681,17 +917,31 @@ class ProviderModelsAPITests(APITestCase):
         resp = self.client.post(
             f"/api/ai-gateway/providers/{provider.pk}/models/import/",
             {"models": [{"model_name": "bad", "model_type": "LLM",
-                         "api_protocol": "openai_images"}]},
+                         "api_protocol": "edge_speech"}]},
             format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertTrue(str(resp.data["detail"]).startswith(
             "protocol_capability_mismatch:"))
         self.assertFalse(AIModel.objects.filter(model_name="bad").exists())
 
+    def test_import_family_key_and_unknown_protocol_400(self):
+        provider = self._kling_provider()
+        self.client.force_authenticate(self.admin)
+        url = f"/api/ai-gateway/providers/{provider.pk}/models/import/"
+        for protocol in ("custom", "not-a-protocol"):
+            resp = self.client.post(url, {"models": [
+                {"model_name": "bad-protocol", "model_type": "IMAGE",
+                 "api_protocol": protocol},
+            ]}, format="json")
+            self.assertEqual(resp.status_code, 400, protocol)
+            self.assertTrue(
+                str(resp.data["detail"]).startswith("unknown_protocol:"), protocol)
+        self.assertEqual(AIModel.objects.filter(provider=provider).count(), 0)
+
     def test_import_inherited_provider_protocol_family_mismatch_400(self):
         provider = AIProvider.objects.create(
-            name="LLM 聚合", provider_type="LLM", adapter_type="openrouter",
-            api_protocol="openai_chat",
+            name="Anthropic 供应商", provider_type="LLM", adapter_type="openrouter",
+            api_protocol="anthropic_messages",
             base_url="https://openrouter.ai/api/v1",
             api_key_encrypted="k", priority=1)
         self.client.force_authenticate(self.admin)
@@ -770,8 +1020,9 @@ class ProtocolFieldAPITests(APITestCase):
             "name": "错配供应商",
             "provider_type": "LLM",
             "adapter_type": "openai",
-            "api_protocol": "openai_images",
-            "base_url": "https://api.openai.com/v1",
+            "api_protocol": "edge_speech",
+            # 用公网 IP 字面量，避免测试依赖本机 DNS（IPv6 特殊地址会被 SSRF 校验拒绝）。
+            "base_url": "https://8.8.8.8/v1",
             "visibility": "platform",
         }, format="json")
         self.assertEqual(resp.status_code, 400)
@@ -781,7 +1032,7 @@ class ProtocolFieldAPITests(APITestCase):
     def test_provider_type_patch_revalidates_existing_protocol(self):
         provider = AIProvider.objects.create(
             name="LLM 供应商", provider_type="LLM", adapter_type="openai",
-            api_protocol="openai_chat",
+            api_protocol="anthropic_messages",
             base_url="https://api.openai.com/v1", api_key_encrypted="k", priority=1)
         resp = self.client.patch(
             f"/api/ai-providers/{provider.pk}/",
@@ -804,7 +1055,7 @@ class ProtocolFieldAPITests(APITestCase):
         self.assertEqual(resp.status_code, 201)
         model_id = resp.data["id"]
         detail = self.client.get(f"/api/ai-models/{model_id}/")
-        self.assertEqual(detail.data["api_protocol"], "openai_images")
+        self.assertEqual(detail.data["api_protocol"], "openai_compat")
 
         resp = self.client.patch(
             f"/api/ai-models/{model_id}/", {"api_protocol": ""}, format="json")
@@ -816,7 +1067,7 @@ class ProtocolFieldAPITests(APITestCase):
             "model_name": "bad-image-protocol",
             "display_name": "Bad",
             "model_type": "IMAGE",
-            "api_protocol": "openai_chat",
+            "api_protocol": "edge_speech",
         }, format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertIsInstance(resp.data["detail"], str)

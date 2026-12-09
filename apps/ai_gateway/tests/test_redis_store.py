@@ -89,6 +89,50 @@ class StoreContractMixin:
         self.assertEqual(rl.current_concurrent(9), 0)
         self.assertIsNotNone(rl.try_acquire(9, max_concurrent=1))
 
+    def test_concurrent_acquire_respects_limit(self):
+        """并发 acquire 的清理/计数/写入必须原子，不能同时越过上限。"""
+        store = self.store
+        results, barrier = [], threading.Barrier(20)
+
+        def worker():
+            rl = RateLimiter(store=store)
+            barrier.wait()
+            results.append(rl.try_acquire(5, max_rpm=100, max_concurrent=3) is not None)
+
+        threads = [threading.Thread(target=worker) for _ in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results.count(True), 3)
+        self.assertEqual(RateLimiter(store=store).current_concurrent(5), 3)
+        self.assertEqual(RateLimiter(store=store).current_rpm(5), 3)
+
+    def test_concurrent_acquire_release_no_error(self):
+        """acquire 清理迭代与 release 删除交错时不得抛 dict 变更异常。"""
+        store = self.store
+        errors = []
+        barrier = threading.Barrier(12)
+
+        def worker():
+            rl = RateLimiter(store=store)
+            barrier.wait()
+            try:
+                for _ in range(30):
+                    token = rl.try_acquire(6, max_concurrent=3)
+                    if token:
+                        rl.release(6, token)
+            except Exception as exc:  # noqa: BLE001 — 收集并发异常用于断言
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(RateLimiter(store=store).current_concurrent(6), 0)
+
     def test_breaker_cycle(self):
         cb = CircuitBreaker(store=self.store, cooldown_seconds=30, max_cooldown_seconds=100)
         for _ in range(5):
@@ -120,24 +164,6 @@ class MemoryStoreContractTests(StoreContractMixin, SimpleTestCase):
 class RedisStoreContractTests(StoreContractMixin, SimpleTestCase):
     def make_store(self):
         return _fake_store()
-
-    def test_concurrent_acquire_respects_limit(self):
-        store = self.store
-        results, barrier = [], threading.Barrier(20)
-
-        def worker():
-            rl = RateLimiter(store=store)
-            barrier.wait()
-            results.append(rl.try_acquire(5, max_rpm=100, max_concurrent=3) is not None)
-
-        threads = [threading.Thread(target=worker) for _ in range(20)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual(results.count(True), 3)
-        self.assertEqual(RateLimiter(store=store).current_concurrent(5), 3)
-        self.assertEqual(RateLimiter(store=store).current_rpm(5), 3)
 
     def test_concurrent_probe_single_winner(self):
         cb = CircuitBreaker(store=self.store)
@@ -182,6 +208,31 @@ class RedisStoreContractTests(StoreContractMixin, SimpleTestCase):
         with self.assertRaises(redis.ConnectionError):
             client.ping.side_effect = redis.ConnectionError("down")
             store.ping()  # 启动探活不降级，get_store 据此回落内存
+
+    def test_connection_error_degrades_atomic_acquire(self):
+        """显式 Redis 连接异常：降级到进程内内存后并发上限仍恰好生效。"""
+        import redis
+
+        class _DownClient:
+            def pipeline(self):
+                raise redis.ConnectionError("down")
+
+        store = RedisStore(client=_DownClient())
+        results, barrier = [], threading.Barrier(20)
+
+        def worker():
+            rl = RateLimiter(store=store)
+            barrier.wait()
+            results.append(rl.try_acquire(8, max_concurrent=3) is not None)
+
+        with self.assertLogs("apps.ai_gateway.redis_client", level="WARNING"):
+            threads = [threading.Thread(target=worker) for _ in range(20)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(results.count(True), 3)
+        self.assertEqual(store._fallback.zcard("rl:8:conc"), 3)
 
 
 class EdgeTTSAdapterTests(SimpleTestCase):

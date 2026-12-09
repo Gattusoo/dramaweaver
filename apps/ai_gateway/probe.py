@@ -564,14 +564,24 @@ def run_probe(base_url, api_key, *, visibility, provider=None, deep=False,
     if outcomes["openai_chat"]["http_status"] == 404 \
             and openai_catalog["http_status"] == 404:
         warnings.append("base_url_may_miss_version")
+    shallow_probes = [
+        outcomes["openai_chat"], outcomes["openai_responses"],
+        outcomes["anthropic_messages"], gemini_result]
+    if any(outcome.get("evidence") == "accepted_empty_request"
+           for outcome in shallow_probes):
+        warnings.append("use_deep_probe")
 
     compatible = [p["protocol"] for p in probes if p["status"] == "compatible"]
     limited = [p["protocol"] for p in probes if p["status"] == "quota_limited"]
+    limited_families = [
+        "openai_compat" if p == "openai_chat" else p for p in limited]
     included = [p for p in PROBE_PROTOCOLS if p in compatible or p in limited]
     if included:
-        recommendation = "+".join(included)
+        # 输出五类协议家族标识：openai_chat 探测归属 openai_compat 家族。
+        recommendation = "+".join(
+            "openai_compat" if p == "openai_chat" else p for p in included)
     elif "openai_catalog" in models_source:
-        recommendation = "custom_openai"
+        recommendation = "openai_compat"
     else:
         recommendation = "manual"
 
@@ -619,6 +629,6 @@ def run_probe(base_url, api_key, *, visibility, provider=None, deep=False,
         "models_source": models_source,
         "models_truncated": models_truncated,
         "recommendation": recommendation,
-        "recommendation_limited": limited,
+        "recommendation_limited": limited_families,
         "warnings": warnings,
     }

@@ -53,12 +53,12 @@ class RateLimiter:
         token = None
         if max_concurrent:
             now = time.time()
-            # 清理已过期成员（含崩溃泄漏的租约）后再计数
-            self.store.zremrangebyscore(conc_key, 0, now)
-            if self.store.zcard(conc_key) >= max_concurrent:
-                return None
             token = f"{provider_id}:{uuid.uuid4().hex}"
-            self.store.zadd(conc_key, token, now + self._lease_seconds())
+            # 清理过期成员 + 计数 + 写入必须原子，否则并发请求会同时通过上限检查。
+            if not self.store.acquire_slot(
+                    conc_key, token, now + self._lease_seconds(), max_concurrent,
+                    now=now):
+                return None
         if max_rpm:
             rpm = self.store.incr(rpm_key)
             if rpm == 1 or self.store.ttl(rpm_key) < 0:

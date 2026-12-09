@@ -104,10 +104,11 @@ class ProbeCoreTests(SimpleTestCase):
         self.assertEqual(statuses["openai_responses"], "not_found")
         self.assertEqual(statuses["anthropic_messages"], "not_found")
         self.assertEqual(statuses["gemini_generate"], "compatible")
+        self.assertEqual({p["family"] for p in result["probes"]}, {"LLM"})
         names = {m["model_name"] for m in result["models"]}
         self.assertEqual(names, {"gpt-4o-mini", "gemini-2.5-flash"})
         self.assertEqual(result["models_source"], ["openai_catalog", "gemini_catalog"])
-        self.assertIn("openai_chat", result["recommendation"])
+        self.assertIn("openai_compat", result["recommendation"])
         self.assertIn("gemini_generate", result["recommendation"])
 
     def test_catalog_auth_headers(self):
@@ -194,8 +195,8 @@ class ProbeCoreTests(SimpleTestCase):
         chat_probe = next(p for p in result["probes"] if p["protocol"] == "openai_chat")
         self.assertEqual(chat_probe["status"], "quota_limited")
         self.assertEqual(chat_probe["evidence"], "insufficient_quota")
-        self.assertIn("openai_chat", result["recommendation"])
-        self.assertEqual(result["recommendation_limited"], ["openai_chat"])
+        self.assertIn("openai_compat", result["recommendation"])
+        self.assertEqual(result["recommendation_limited"], ["openai_compat"])
 
     def test_rate_limit_evidence(self):
         def chat(request):
@@ -301,7 +302,7 @@ class ProbeCoreTests(SimpleTestCase):
                 chat=all_404, responses=all_404, messages=all_404, gemini=all_404,
                 models=models_ok, v1_models=all_404)):
             result = run_probe("https://x.example/v1", "k", visibility="platform")
-        self.assertEqual(result["recommendation"], "custom_openai")
+        self.assertEqual(result["recommendation"], "openai_compat")
 
         with _ProbeClientPatcher(_default_handler(
                 chat=all_404, responses=all_404, messages=all_404, gemini=all_404,
@@ -345,6 +346,7 @@ class ProbeCoreTests(SimpleTestCase):
         chat_probe = next(p for p in result["probes"] if p["protocol"] == "openai_chat")
         self.assertEqual(chat_probe["status"], "unsupported")
         self.assertEqual(chat_probe["evidence"], "accepted_empty_request")
+        self.assertIn("use_deep_probe", result["warnings"])
 
     def test_request_budget_shallow(self):
         calls = []

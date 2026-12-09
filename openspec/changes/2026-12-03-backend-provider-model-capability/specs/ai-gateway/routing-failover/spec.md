@@ -57,7 +57,7 @@
 #### Scenario: 空 failover fallback 全局
 
 - **WHEN** AgentConfig.llm_failover=null，主模型失败
-- **THEN** 系统查询同 provider_type=LLM 的所有 active provider 按 priority 排序，跳过已尝试和熔断中的，选下一个
+- **THEN** 系统遍历所有 active provider（不按 provider_type 过滤）并按 priority 排序，再按请求能力（`model_type`）过滤其模型；跳过已尝试和熔断中的，选下一个可用 provider
 
 #### Scenario: 全局 fallback 只选同能力模型
 

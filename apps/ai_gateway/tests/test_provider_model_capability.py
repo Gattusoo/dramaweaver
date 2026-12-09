@@ -153,11 +153,40 @@ class SupportedAdaptersEndpointTests(APITestCase):
         resp = self.client.get("/api/ai-gateway/adapters/")
         self.assertEqual(resp.status_code, 200)
         data = _unwrap(resp)
-        self.assertEqual(data["count"], len(PROTOCOLS))
-        self.assertNotIn("adapters", data)
-        self.assertTrue({p["protocol"] for p in data["protocols"]["LLM"]} >= {
-            "openai_chat", "openai_responses", "anthropic_messages", "gemini_generate"})
-        self.assertIn("openai_images", {p["protocol"] for p in data["protocols"]["IMAGE"]})
+        # 五类协议家族 + 兼容的能力分组视图。
+        self.assertEqual(data["count"], 5)
+        families = {f["family"]: f for f in data["families"]}
+        self.assertEqual(set(families), {
+            "openai_compat", "openai_responses", "anthropic_messages",
+            "gemini_generate", "custom"})
+        self.assertEqual(families["openai_compat"]["types"],
+                         ["LLM", "IMAGE", "TTS", "VIDEO"])
+        self.assertEqual(families["custom"]["types"], ["IMAGE", "TTS", "VIDEO"])
+        self.assertEqual(families["openai_responses"]["types"], ["LLM"])
+        for family in families.values():
+            self.assertTrue(family["label"])
+            self.assertTrue(family["protocols"])
+        # families 中协议实现与注册表一致；旧按能力协议名不再出现。
+        family_protocols = {
+            impl["protocol"] for f in families.values() for impl in f["protocols"]}
+        self.assertEqual(family_protocols, set(PROTOCOLS))
+        for legacy in ("openai_chat", "openai_images", "openai_audio_speech",
+                       "openai_videos", "custom_openai", "openai", "claude"):
+            self.assertNotIn(legacy, family_protocols)
+
+        # 兼容视图：能力组由协议 types 派生；custom 实现只进 CUSTOM 组。
+        groups = data["protocols"]
+        self.assertEqual({p["protocol"] for p in groups["LLM"]}, {
+            "openai_compat", "openai_responses", "anthropic_messages",
+            "gemini_generate"})
+        self.assertEqual({p["protocol"] for p in groups["IMAGE"]}, {"openai_compat"})
+        self.assertEqual({p["protocol"] for p in groups["TTS"]}, {"openai_compat"})
+        self.assertEqual({p["protocol"] for p in groups["VIDEO"]}, {"openai_compat"})
+        self.assertEqual({p["protocol"] for p in groups["CUSTOM"]}, {
+            key for key, info in PROTOCOLS.items() if info["family"] == "custom"})
+        for items in groups.values():
+            for item in items:
+                self.assertIn(item["protocol"], PROTOCOLS)
 
     def test_non_admin_403(self):
         self.client.force_authenticate(CustomUser.objects.create_user(
@@ -192,26 +221,143 @@ class ProviderProtocolWriteTests(APITestCase):
         resp = self._post(adapter_type="openai")
         self.assertEqual(resp.status_code, 201, resp.content)
         data = _unwrap(resp)
-        self.assertEqual(data["api_protocol"], "openai_chat")
+        self.assertEqual(data["api_protocol"], "openai_compat")
         self.assertEqual(data["adapter_type"], "openai")
         self.assertEqual(
-            AIProvider.objects.get(pk=data["id"]).api_protocol, "openai_chat")
+            AIProvider.objects.get(pk=data["id"]).api_protocol, "openai_compat")
 
     def test_adapter_type_conflict_400(self):
         resp = self._post(adapter_type="openai", api_protocol="anthropic_messages")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("protocol_conflict", str(resp.data))
 
-    def test_protocol_config_only_for_custom_openai(self):
-        resp = self._post(adapter_type="openai",
+    def test_alias_inherited_capability_checked_on_provider_type_patch(self):
+        # provider_type 变更时，生效协议可能仅来自旧 adapter_type 别名。
+        provider = _provider(adapter_type="edge", provider_type="TTS")
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider.pk}/",
+            {"provider_type": "LLM"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("protocol_capability_mismatch", str(resp.data))
+        provider.refresh_from_db()
+        self.assertEqual(provider.provider_type, "TTS")
+
+    def test_protocol_config_requires_openai_compat(self):
+        # 路径覆盖只属于 OpenAI 兼容家族；仅支持 LLM 的协议带路径覆盖应 400。
+        resp = self._post(api_protocol="anthropic_messages",
                           protocol_config={"chat_path": "/v2/chat"})
         self.assertEqual(resp.status_code, 400)
         self.assertIn("protocol_config", str(resp.data))
-        resp = self._post(adapter_type="custom_openai",
+        resp = self._post(adapter_type="openai",
                           protocol_config={"chat_path": "/v2/chat"})
         self.assertEqual(resp.status_code, 201, resp.content)
         data = _unwrap(resp)
+        self.assertEqual(data["api_protocol"], "openai_compat")
         self.assertEqual(data["protocol_config"]["chat_path"], "/v2/chat")
+
+    def test_family_key_is_not_writable_protocol(self):
+        # custom 是家族分组键；直接写会造成与具体实现的静默歧义 → 400。
+        resp = self._post(api_protocol="custom")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+        self.assertIn("具体实现", str(resp.data))
+        # adapter_type 兼容写同样拒绝家族键。
+        resp = self._post(adapter_type="custom")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+
+    def test_agnes_video_provider_write_video_200(self):
+        resp = self._post(provider_type="VIDEO", api_protocol="agnes_video")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        data = _unwrap(resp)
+        self.assertEqual(data["api_protocol"], "agnes_video")
+        self.assertEqual(
+            AIProvider.objects.get(pk=data["id"]).api_protocol, "agnes_video")
+
+    def test_agnes_video_provider_write_rejects_non_video_400(self):
+        for provider_type in ("LLM", "IMAGE", "TTS"):
+            resp = self._post(name=f"agnes-{provider_type.lower()}",
+                              provider_type=provider_type,
+                              api_protocol="agnes_video")
+            self.assertEqual(resp.status_code, 400, (provider_type, resp.content))
+            self.assertIn("protocol_capability_mismatch", str(resp.data))
+        self.assertFalse(AIProvider.objects.filter(name__startswith="agnes-").exists())
+
+    def test_unknown_protocol_rejected_400(self):
+        resp = self._post(api_protocol="not-a-protocol")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+        self.assertFalse(AIProvider.objects.filter(name="proto-provider").exists())
+
+    def test_old_capability_protocol_names_normalized_on_write(self):
+        # 旧按能力协议名是写入别名：响应与落库都是 openai_compat。
+        for raw in ("openai_chat", "openai_images", "openai_audio_speech",
+                    "openai_videos", "custom_openai"):
+            resp = self._post(name=f"legacy-{raw}", api_protocol=raw)
+            self.assertEqual(resp.status_code, 201, (raw, resp.content))
+            data = _unwrap(resp)
+            self.assertEqual(data["api_protocol"], "openai_compat", raw)
+            self.assertEqual(
+                AIProvider.objects.get(pk=data["id"]).api_protocol,
+                "openai_compat", raw)
+        # PATCH 同一写入分支。
+        provider = _provider(name="legacy-patch", api_protocol="anthropic_messages")
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider.pk}/",
+            {"api_protocol": "openai_chat"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        provider.refresh_from_db()
+        self.assertEqual(provider.api_protocol, "openai_compat")
+
+    def test_family_key_rejected_on_patch(self):
+        provider = _provider(name="patch-family", api_protocol="openai_compat")
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider.pk}/",
+            {"api_protocol": "custom"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+        provider.refresh_from_db()
+        self.assertEqual(provider.api_protocol, "openai_compat")
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider.pk}/",
+            {"adapter_type": "custom"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+
+    def test_switch_protocol_requires_clearing_path_config(self):
+        resp = self._post(adapter_type="openai",
+                          protocol_config={"chat_path": "/v2/chat"})
+        self.assertEqual(resp.status_code, 201, resp.content)
+        provider_id = _unwrap(resp)["id"]
+        # 只切协议、不显式清空存量路径覆盖 → 状态不变量 400。
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider_id}/",
+            {"api_protocol": "anthropic_messages"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("protocol_config", str(resp.data))
+        provider = AIProvider.objects.get(pk=provider_id)
+        self.assertEqual(provider.api_protocol, "openai_compat")
+        self.assertEqual(provider.protocol_config["chat_path"], "/v2/chat")
+        # 显式清空后允许切换。
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider_id}/",
+            {"api_protocol": "anthropic_messages", "protocol_config": {}},
+            format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        provider.refresh_from_db()
+        self.assertEqual(provider.api_protocol, "anthropic_messages")
+        self.assertEqual(provider.protocol_config, {})
+
+    def test_legacy_adapter_type_provider_can_use_path_config(self):
+        # 存量 provider：api_protocol 为空，靠 adapter_type=openai 解析为
+        # openai_compat；不能被误拒。
+        provider = _provider(api_protocol=None, adapter_type="openai")
+        resp = self.client.patch(
+            f"/api/ai-providers/{provider.pk}/",
+            {"protocol_config": {"chat_path": "/v2/chat"}}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        provider.refresh_from_db()
+        self.assertEqual(provider.protocol_config["chat_path"], "/v2/chat")
 
 
 class ModelProtocolWriteTests(APITestCase):
@@ -233,14 +379,156 @@ class ModelProtocolWriteTests(APITestCase):
         resp = self._post(adapter_type="openai")
         self.assertEqual(resp.status_code, 201, resp.content)
         data = _unwrap(resp)
-        self.assertEqual(data["api_protocol"], "openai_chat")
+        self.assertEqual(data["api_protocol"], "openai_compat")
         self.assertEqual(
-            AIModel.objects.get(pk=data["id"]).api_protocol, "openai_chat")
+            AIModel.objects.get(pk=data["id"]).api_protocol, "openai_compat")
 
     def test_model_adapter_type_conflict_400(self):
         resp = self._post(adapter_type="openai", api_protocol="anthropic_messages")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("protocol_conflict", str(resp.data))
+
+    def test_model_family_key_and_unknown_protocol_rejected(self):
+        resp = self._post(api_protocol="custom")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+        resp = self._post(api_protocol="not-a-protocol")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+        self.assertFalse(AIModel.objects.filter(model_name="proto-model").exists())
+
+    def test_agnes_video_model_write_video_200(self):
+        resp = self._post(model_name="agnes-vid", model_type="VIDEO",
+                          api_protocol="agnes_video")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(_unwrap(resp)["api_protocol"], "agnes_video")
+        self.assertEqual(
+            AIModel.objects.get(model_name="agnes-vid").api_protocol, "agnes_video")
+
+    def test_agnes_video_model_write_rejects_non_video_400(self):
+        for model_type in ("LLM", "IMAGE", "TTS"):
+            resp = self._post(model_name=f"agnes-{model_type.lower()}",
+                              model_type=model_type,
+                              api_protocol="agnes_video")
+            self.assertEqual(resp.status_code, 400, (model_type, resp.content))
+            self.assertIn("protocol_capability_mismatch", str(resp.data))
+        self.assertFalse(AIModel.objects.filter(model_name__startswith="agnes-").exists())
+
+    def test_model_old_capability_protocol_names_normalized_on_write(self):
+        resp = self._post(model_name="legacy-img", model_type="IMAGE",
+                          api_protocol="openai_images")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        self.assertEqual(
+            AIModel.objects.get(model_name="legacy-img").api_protocol, "openai_compat")
+        resp = self._post(model_name="legacy-llm", model_type="LLM",
+                          api_protocol="openai_chat")
+        self.assertEqual(resp.status_code, 201, resp.content)
+        model = AIModel.objects.get(model_name="legacy-llm")
+        self.assertEqual(model.api_protocol, "openai_compat")
+        resp = self.client.patch(
+            f"/api/ai-models/{model.pk}/",
+            {"api_protocol": "openai_videos"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        model.refresh_from_db()
+        self.assertEqual(model.api_protocol, "openai_compat")
+
+    def test_model_family_key_rejected_on_patch(self):
+        model = _model(self.provider, "patch-family", api_protocol="openai_chat")
+        resp = self.client.patch(
+            f"/api/ai-models/{model.pk}/",
+            {"api_protocol": "custom"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+        model.refresh_from_db()
+        self.assertEqual(model.api_protocol, "openai_chat")
+        resp = self.client.patch(
+            f"/api/ai-models/{model.pk}/",
+            {"adapter_type": "custom"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unknown_protocol", str(resp.data))
+
+    def test_gemini_path_model_name_invalid_rejected_on_create(self):
+        resp = self._post(model_name="../admin", api_protocol="gemini_generate")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("invalid_model_name", str(resp.data))
+        self.assertFalse(AIModel.objects.filter(model_name="../admin").exists())
+
+    def test_gemini_path_model_name_invalid_rejected_on_patch(self):
+        model = _model(self.provider, "gemini-ok", api_protocol="gemini_generate")
+        resp = self.client.patch(
+            f"/api/ai-models/{model.pk}/", {"model_name": "a/b"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("invalid_model_name", str(resp.data))
+        model.refresh_from_db()
+        self.assertEqual(model.model_name, "gemini-ok")
+
+    def test_path_model_name_checked_via_inherited_provider_protocol(self):
+        provider = _provider(api_protocol="gemini_generate")
+        body = {"provider": provider.pk, "model_name": "../admin",
+                "display_name": "x", "model_type": "LLM"}
+        resp = self.client.post("/api/ai-models/", body, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("invalid_model_name", str(resp.data))
+        self.assertFalse(AIModel.objects.filter(provider=provider).exists())
+
+    def test_path_model_name_checked_via_inherited_protocol_on_patch(self):
+        provider = _provider(api_protocol="gemini_generate")
+        model = _model(provider, "gemini-ok", model_type="LLM")
+        resp = self.client.patch(
+            f"/api/ai-models/{model.pk}/",
+            {"model_name": "../admin"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("invalid_model_name", str(resp.data))
+        model.refresh_from_db()
+        self.assertEqual(model.model_name, "gemini-ok")
+
+    def test_inherited_provider_protocol_capability_mismatch_on_create(self):
+        provider = _provider(api_protocol="anthropic_messages")
+        body = {"provider": provider.pk, "model_name": "img-x",
+                "display_name": "x", "model_type": "IMAGE"}
+        resp = self.client.post("/api/ai-models/", body, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("protocol_capability_mismatch", str(resp.data))
+        self.assertFalse(AIModel.objects.filter(provider=provider).exists())
+
+    def test_inherited_protocol_checked_when_patch_changes_type(self):
+        provider = _provider(api_protocol="anthropic_messages")
+        model = _model(provider, "llm-ok", model_type="LLM")
+        resp = self.client.patch(
+            f"/api/ai-models/{model.pk}/",
+            {"model_type": "IMAGE"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("protocol_capability_mismatch", str(resp.data))
+        model.refresh_from_db()
+        self.assertEqual(model.model_type, "LLM")
+
+    def test_unrelated_patch_not_blocked_by_historical_mismatch(self):
+        provider = _provider(api_protocol="anthropic_messages")
+        model = _model(provider, "legacy-bad", model_type="IMAGE")
+        resp = self.client.patch(
+            f"/api/ai-models/{model.pk}/",
+            {"display_name": "renamed"}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        model.refresh_from_db()
+        self.assertEqual(model.display_name, "renamed")
+
+    def test_legacy_protocol_values_normalized_on_read(self):
+        from apps.ai_gateway.model_catalog import _existing_models
+
+        legacy = _model(self.provider, "legacy-img", model_type="IMAGE",
+                        api_protocol="openai_images")
+        resp = self.client.get(f"/api/ai-models/{legacy.pk}/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(_unwrap(resp)["api_protocol"], "openai_compat")
+
+        existing = {row["model_name"]: row for row in _existing_models(self.provider)}
+        self.assertEqual(existing["legacy-img"]["api_protocol"], "openai_compat")
+
+        self.provider.api_protocol = "openai_chat"
+        self.provider.save(update_fields=["api_protocol"])
+        resp = self.client.get(f"/api/ai-providers/{self.provider.pk}/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(_unwrap(resp)["api_protocol"], "openai_compat")
 
 
 class AuditCommandTests(TestCase):

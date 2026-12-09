@@ -40,28 +40,51 @@ class AIModelSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         data = super().to_representation(instance)
         # 读侧回显：模型协议优先，否则继承 provider 解析结果（adapter_type 已弃用）。
-        from .protocols import resolve_model_protocol
+        from .protocols import normalize_protocol, resolve_model_protocol
         data["adapter_type"] = resolve_model_protocol(
             getattr(instance, "provider", None), instance) or ""
+        # 旧按能力拆分的协议名（openai_chat/openai_images/...）归一为五类协议。
+        if data.get("api_protocol"):
+            data["api_protocol"] = normalize_protocol(data["api_protocol"])
         return data
 
     def validate(self, attrs):
-        from .protocols import PROTOCOL_ALIASES, PROTOCOLS, protocol_matches_type
+        from .protocols import (
+            PROTOCOLS,
+            normalize_protocol,
+            normalize_writable_protocol,
+            protocol_matches_type,
+            protocol_write_error,
+            resolve_provider_protocol,
+        )
 
         model_type = attrs.get("model_type") or getattr(self.instance, "model_type", None)
+        adapter_submitted = "adapter_type" in attrs
         submitted_adapter = attrs.pop("adapter_type", None)
         submitted_adapter = (submitted_adapter or "").strip().lower()
         if "api_protocol" in attrs:
-            api_protocol = attrs.get("api_protocol") or None
+            raw_protocol = attrs.get("api_protocol") or None
+            write_error = protocol_write_error(raw_protocol) if raw_protocol else None
+            if write_error:
+                raise ProtocolContractError(f"unknown_protocol: {write_error}")
+            api_protocol = (
+                normalize_writable_protocol(raw_protocol) if raw_protocol else None)
+            if raw_protocol and api_protocol is None:
+                raise ProtocolContractError(
+                    f"unknown_protocol: 未知的 api_protocol: {raw_protocol}")
             attrs["api_protocol"] = api_protocol
         else:
-            api_protocol = getattr(self.instance, "api_protocol", None)
+            api_protocol = normalize_protocol(
+                getattr(self.instance, "api_protocol", None))
         if submitted_adapter:
-            alias_protocol = PROTOCOL_ALIASES.get(submitted_adapter)
-            if alias_protocol is None and submitted_adapter in PROTOCOLS:
-                alias_protocol = submitted_adapter
+            write_error = protocol_write_error(submitted_adapter)
+            if write_error:
+                raise ProtocolContractError(
+                    f"unknown_protocol: adapter_type {write_error}")
+            alias_protocol = normalize_writable_protocol(submitted_adapter)
             if alias_protocol is None:
-                raise ProtocolContractError(f"未知的 adapter_type: {submitted_adapter}")
+                raise ProtocolContractError(
+                    f"unknown_protocol: 未知的 adapter_type: {submitted_adapter}")
             if api_protocol and api_protocol != alias_protocol:
                 raise ProtocolContractError(
                     f"protocol_conflict: api_protocol={api_protocol} 与 "
@@ -69,13 +92,36 @@ class AIModelSerializer(serializers.ModelSerializer):
             if not api_protocol:
                 attrs["api_protocol"] = alias_protocol
                 api_protocol = alias_protocol
-        if api_protocol:
-            if api_protocol not in PROTOCOLS:
+        # 生效协议（显式或继承 provider 默认）都必须支持 model_type：
+        # create 总是校验；PATCH 仅在提交协议/类型/供应商相关字段时校验，
+        # 避免历史错误数据阻塞无关字段更新（如只改 display_name）。
+        provider = attrs.get("provider") or getattr(self.instance, "provider", None)
+        effective_protocol = api_protocol or resolve_provider_protocol(provider)
+        protocol_relevant = (
+            self.instance is None
+            or "model_type" in attrs
+            or "provider" in attrs
+            or "api_protocol" in attrs
+            or adapter_submitted
+        )
+        if effective_protocol and protocol_relevant:
+            if effective_protocol not in PROTOCOLS:
                 raise ProtocolContractError(
-                    f"未知的 api_protocol: {api_protocol}")
-            if model_type and not protocol_matches_type(api_protocol, model_type):
+                    f"未知的 api_protocol: {effective_protocol}")
+            if model_type and not protocol_matches_type(effective_protocol, model_type):
                 raise ProtocolContractError(
-                    f"protocol_capability_mismatch: {api_protocol} 不属于 {model_type} 能力族")
+                    f"protocol_capability_mismatch: {effective_protocol} 不支持 {model_type} 能力")
+        # 路径插值协议（如 gemini_generate）的模型名在保存侧同样校验：
+        # 导入链与运行时适配器之外，直接 POST/PATCH 也不得落库 ../admin 等名字。
+        from .protocols import (
+            protocol_uses_model_in_path,
+            validate_model_name_for_path,
+        )
+        model_name = attrs.get("model_name") or getattr(self.instance, "model_name", "")
+        if protocol_uses_model_in_path(effective_protocol):
+            ok, reason = validate_model_name_for_path(model_name)
+            if not ok:
+                raise ProtocolContractError(f"invalid_model_name: {reason}")
         # capabilities.parameters 结构校验与 source 归一（管理员写侧一律 manual）。
         if "capabilities" in attrs:
             capabilities = attrs.get("capabilities")
@@ -137,10 +183,11 @@ class AIProviderSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             "adapter_type": {
                 "help_text": (
-                    "已弃用：写侧按旧别名归一为 api_protocol，读取回显归一后的协议。"
-                    "旧值如 openai / deepseek / claude / dall_e / seedream / flux / "
-                    "cosyvoice / openai_tts / volcengine_doubao / minimax_tts / edge_tts / "
-                    "kling / hailuo，或自定义 custom_openai(_image/_tts)。"
+                    "已弃用：写侧按旧别名归一为五类协议（openai_compat / "
+                    "openai_responses / anthropic_messages / gemini_generate / custom），"
+                    "读取回显归一后的协议。旧值如 openai / deepseek / claude / dall_e / "
+                    "seedream / flux / cosyvoice / openai_tts / volcengine_doubao / "
+                    "minimax_tts / edge_tts / kling / hailuo，或自定义 custom_openai。"
                 ),
             },
             "base_url": {
@@ -167,6 +214,14 @@ class AIProviderSerializer(serializers.ModelSerializer):
                 ),
             },
         }
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # 旧按能力拆分的协议名归一为五类协议（只改回显，不写库）。
+        if data.get("api_protocol"):
+            from .protocols import normalize_protocol
+            data["api_protocol"] = normalize_protocol(data["api_protocol"])
+        return data
 
     def validate_base_url(self, value):
         ok, reason = validate_base_url(value)
@@ -205,18 +260,30 @@ class AIProviderSerializer(serializers.ModelSerializer):
                 })
 
         from .protocols import (
-            PROTOCOL_ALIASES,
             PROTOCOLS,
+            normalize_protocol,
+            normalize_writable_protocol,
             protocol_matches_type,
+            protocol_write_error,
+            resolve_provider_protocol_from_values,
             validate_protocol_config,
         )
 
         if "api_protocol" in attrs:
-            api_protocol = attrs.get("api_protocol") or None
+            raw_protocol = attrs.get("api_protocol") or None
+            write_error = protocol_write_error(raw_protocol) if raw_protocol else None
+            if write_error:
+                raise ProtocolContractError(f"unknown_protocol: {write_error}")
+            api_protocol = (
+                normalize_writable_protocol(raw_protocol) if raw_protocol else None)
+            if raw_protocol and api_protocol is None:
+                raise ProtocolContractError(
+                    f"unknown_protocol: 未知的 api_protocol: {raw_protocol}")
             attrs["api_protocol"] = api_protocol
         else:
-            api_protocol = (getattr(self.instance, "api_protocol", None)
-                            if self.instance is not None else None)
+            api_protocol = normalize_protocol(
+                getattr(self.instance, "api_protocol", None)
+                if self.instance is not None else None)
 
         # adapter_type 兼容写：归一为 api_protocol；同时提交且归一后不一致 → protocol_conflict
         submitted_adapter = attrs.get("adapter_type")
@@ -224,55 +291,75 @@ class AIProviderSerializer(serializers.ModelSerializer):
         if submitted_adapter is not None:
             submitted_adapter = (submitted_adapter or "").strip().lower()
             if submitted_adapter:
-                alias_protocol = PROTOCOL_ALIASES.get(submitted_adapter)
-                if alias_protocol is None and submitted_adapter in PROTOCOLS:
-                    alias_protocol = submitted_adapter
+                write_error = protocol_write_error(submitted_adapter)
+                if write_error:
+                    raise ProtocolContractError(
+                        f"unknown_protocol: adapter_type {write_error}")
+                alias_protocol = normalize_writable_protocol(submitted_adapter)
                 if alias_protocol is None:
                     raise ProtocolContractError(
-                        f"未知的 adapter_type: {submitted_adapter}")
+                        f"unknown_protocol: 未知的 adapter_type: {submitted_adapter}")
                 if api_protocol and api_protocol != alias_protocol:
                     conflict = (api_protocol, submitted_adapter, alias_protocol)
                 if not api_protocol:
                     attrs["api_protocol"] = alias_protocol
                     api_protocol = alias_protocol
 
-        # 协议族校验先于冲突上报：显式 api_protocol 本身不合法时应报更具体的错误。
-        if api_protocol and ("api_protocol" in attrs or "provider_type" in attrs):
-            if api_protocol not in PROTOCOLS:
+        # 协议能力校验先于冲突上报：显式、别名或继承的生效协议都必须支持 provider_type。
+        provider_type = (attrs.get("provider_type")
+                         or getattr(self.instance, "provider_type", None))
+        effective_protocol = api_protocol or resolve_provider_protocol_from_values(
+            attrs.get("api_protocol") if "api_protocol" in attrs
+            else (getattr(self.instance, "api_protocol", None) if self.instance else None),
+            attrs.get("adapter_type") if "adapter_type" in attrs
+            else (getattr(self.instance, "adapter_type", "") if self.instance else ""),
+        )
+        protocol_relevant = self.instance is None or any(
+            key in attrs for key in ("api_protocol", "adapter_type", "provider_type"))
+        if effective_protocol and protocol_relevant:
+            if effective_protocol not in PROTOCOLS:
                 raise ProtocolContractError(
-                    f"未知的 api_protocol: {api_protocol}")
-            provider_type = (attrs.get("provider_type")
-                             or getattr(self.instance, "provider_type", None))
-            if provider_type and not protocol_matches_type(api_protocol, provider_type):
+                    f"未知的 api_protocol: {effective_protocol}")
+            if provider_type and not protocol_matches_type(effective_protocol, provider_type):
                 raise ProtocolContractError(
-                    f"protocol_capability_mismatch: {api_protocol} "
-                    f"不属于 {provider_type} 能力族")
+                    f"protocol_capability_mismatch: {effective_protocol} "
+                    f"不支持 {provider_type} 能力")
         if conflict:
             api, adapter, alias = conflict
             raise ProtocolContractError(
                 f"protocol_conflict: api_protocol={api} 与 "
                 f"adapter_type={adapter}（归一为 {alias}）不一致")
 
-        # protocol_config 只允许 custom_openai；结构非法 400。
-        if "protocol_config" in attrs:
-            protocol_config = attrs.get("protocol_config") or {}
-            ok, reason = validate_protocol_config(protocol_config)
-            if not ok:
-                raise serializers.ValidationError({"protocol_config": [reason]})
-            if protocol_config:
-                effective = (
-                    api_protocol
-                    or (getattr(self.instance, "api_protocol", None)
-                        if self.instance is not None else None)
-                    or PROTOCOL_ALIASES.get((attrs.get("adapter_type")
-                                             or getattr(self.instance, "adapter_type", "")
-                                             or "").strip().lower())
+        # protocol_config 仅 openai_compat（OpenAI 兼容家族）支持路径覆盖。
+        # 状态不变量：切换协议时若未显式清空存量配置，也按非 openai_compat 拒绝；
+        # 旧 adapter_type 别名（openai / custom_openai）按运行期解析结果参与判定。
+        protocol_touched = any(
+            key in attrs for key in ("api_protocol", "adapter_type", "protocol_config"))
+        if protocol_touched:
+            if "protocol_config" in attrs:
+                protocol_config = attrs.get("protocol_config") or {}
+                ok, reason = validate_protocol_config(protocol_config)
+                if not ok:
+                    raise serializers.ValidationError({"protocol_config": [reason]})
+            else:
+                protocol_config = (
+                    getattr(self.instance, "protocol_config", None) or {}
+                    if self.instance is not None else {}
                 )
-                if effective != "custom_openai":
-                    raise serializers.ValidationError({
-                        "protocol_config": ["仅 custom_openai 协议支持路径覆盖。"]
-                    })
-            attrs["protocol_config"] = protocol_config
+            effective = resolve_provider_protocol_from_values(
+                attrs.get("api_protocol") if "api_protocol" in attrs
+                else getattr(self.instance, "api_protocol", None),
+                attrs.get("adapter_type") if "adapter_type" in attrs
+                else getattr(self.instance, "adapter_type", ""),
+            )
+            if protocol_config and effective != "openai_compat":
+                raise serializers.ValidationError({
+                    "protocol_config": [
+                        "仅 OpenAI 兼容（openai_compat）协议支持路径覆盖；切换协议前请先清空 protocol_config。"
+                    ]
+                })
+            if "protocol_config" in attrs:
+                attrs["protocol_config"] = protocol_config
 
         return attrs
 

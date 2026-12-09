@@ -1,8 +1,11 @@
 """模型发现：填入 base_url + api_key 后拉取供应商支持的模型列表。
 
 两类来源：
-- live：LLM（OpenAI 兼容 / Claude）通过 GET {base_url}/models 实时拉取。
-- static：IMAGE / TTS / VIDEO 多数供应商无标准列表端点，用 KNOWN_MODELS 静态清单。
+- live：按协议家族实时拉取。openai_compat（含未配置/别名）所有能力走
+  `GET {base_url}/models`（可用 protocol_config.models_path 覆盖），OpenRouter
+  TTS 优先 `/audio/speech/models`；Responses/Anthropic/Gemini 仅 LLM 走各自目录。
+- static：实时拉取失败，或 custom 家族实现（无标准目录端点），用 KNOWN_MODELS
+  静态清单兜底。
 
 始终允许手动填 model_name 兜底 —— 本模块只是“可选下拉”，不强制。
 """
@@ -14,12 +17,14 @@ from .adapters import get_api_key
 from .http import safe_request
 from .protocols import (
     MODEL_TYPES,
-    PROTOCOL_ALIASES,
-    PROTOCOLS,
+    custom_openai_path,
     join_api_url,
+    normalize_protocol,
+    normalize_writable_protocol,
     protocol_for_suggestion,
     protocol_matches_type,
     protocol_uses_model_in_path,
+    protocol_write_error,
     resolve_provider_protocol,
     validate_model_name_for_path,
 )
@@ -355,8 +360,14 @@ def _suggest_model_type(item):
     return None, "unknown", "none"
 
 
-def _live_openai_models(provider):
-    """OpenAI 兼容 GET {base_url}/models -> (models, truncated)。
+def _live_openai_models(provider, resolved_protocol=None):
+    """OpenAI 兼容目录实时拉取 -> (models, truncated)。
+
+    路径默认 `/models`，仅 openai_compat 家族（含未配置）可由
+    protocol_config.models_path 覆盖；openai_responses 即使存在历史路径配置
+    也走默认目录（写侧已拒绝非 openai_compat 的非空 protocol_config）。
+    响应形状不可识别视为拉取失败（抛错由调用方回退静态），
+    不把解析失败当成 live 空列表。
 
     类型是建议而非推断：上游显式模态元数据 → upstream_metadata/high；
     保守名称启发式 → name_heuristic/low；否则 null/unknown/none。
@@ -364,9 +375,25 @@ def _live_openai_models(provider):
     base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
     api_key = get_api_key(provider)
     headers = {"Authorization": f"Bearer {api_key}"}
-    resp = safe_request(provider, "GET", f"{base_url}/models", headers=headers, timeout=15)
+    if resolved_protocol in (None, "openai_compat"):
+        models_path = custom_openai_path(
+            getattr(provider, "protocol_config", None), "models_path")
+    else:
+        models_path = "/models"
+    url = join_api_url(base_url, "openai_compat", models_path)
+    resp = safe_request(provider, "GET", url, headers=headers, timeout=15)
     resp.raise_for_status()
-    data = resp.json().get("data") or []
+    payload = resp.json()
+    if isinstance(payload, list):
+        data = payload
+    elif isinstance(payload, dict):
+        data = payload.get("data")
+        if not isinstance(data, list):
+            data = payload.get("models")
+    else:
+        data = None
+    if not isinstance(data, list):
+        raise TypeError("模型目录响应缺少 data/models 列表")
     out = []
     for item in data:
         if not isinstance(item, dict):
@@ -595,9 +622,9 @@ def _tts_parameters_from_item(item):
 
 
 def _live_openrouter_tts_models(provider):
-    """OpenRouter TTS 目录（/audio/speech/models）；不适用/失败返回 None。"""
+    """OpenRouter TTS 目录（/audio/speech/models）；不适用/形状不可识别返回 None。"""
     protocol = resolve_provider_protocol(provider)
-    if protocol != "openai_audio_speech":
+    if protocol not in (None, "openai_compat"):
         return None
     base_url = (getattr(provider, "base_url", "") or "").rstrip("/")
     try:
@@ -607,16 +634,22 @@ def _live_openrouter_tts_models(provider):
     if host not in ("openrouter.ai", "www.openrouter.ai"):
         return None
     api_key = get_api_key(provider)
-    url = join_api_url(base_url, "openai_audio_speech", "/audio/speech/models")
+    url = join_api_url(base_url, "openai_compat", "/audio/speech/models")
     resp = safe_request(provider, "GET", url,
                         headers={"Authorization": f"Bearer {api_key}"}, timeout=15)
     resp.raise_for_status()
     payload = resp.json()
-    items = payload.get("data")
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = payload.get("data")
+        if not isinstance(items, list):
+            items = payload.get("models")
+    else:
+        items = None
     if not isinstance(items, list):
-        items = payload.get("models")
-    if not isinstance(items, list):
-        return []
+        # 200 但形状不可识别 → 交给调用方走通用路径/静态，不冒充 live 空目录。
+        return None
     out = []
     for item in items:
         if not isinstance(item, dict):
@@ -631,7 +664,7 @@ def _live_openrouter_tts_models(provider):
             "model_type": "TTS",
             "capabilities": {"parameters": parameters} if parameters else {},
             "suggested_model_type": "TTS",
-            "suggested_protocol": "openai_audio_speech",
+            "suggested_protocol": "openai_compat",
             "model_type_source": "upstream_metadata",
             "confidence": "high",
         }
@@ -639,16 +672,36 @@ def _live_openrouter_tts_models(provider):
     return out
 
 
+# openai_compat 家族按供应商默认类型映射到静态清单（发现建议不跨模态猜）。
+_OPENAI_COMPAT_STATIC_BY_PROVIDER_TYPE = {
+    "LLM": "openai_chat",
+    "IMAGE": "openai_images",
+    "TTS": "openai_audio_speech",
+    "VIDEO": "openai_videos",
+}
+
+
 def _static_models(provider, adapter_type, protocol=None):
     """静态目录：按协议（旧 adapter_type 先归一）给出类型与建议协议。
 
-    静态清单是人工核实的显式目录；source 使用 static（参数契约）/
-    upstream_metadata（类型建议）语义。
+    五类协议下 openai_compat 按供应商默认类型取对应静态清单（LLM 无静态清单，
+    走 live 拉取）；静态清单是人工核实的显式目录。
     """
     resolved = protocol or resolve_provider_protocol(provider) \
-        or PROTOCOL_ALIASES.get((adapter_type or "").strip().lower())
+        or normalize_protocol((adapter_type or "").strip().lower())
+    if resolved is None:
+        # 未配置/未知协议按运行时默认 openai_compat 处理，与实时拉取资格一致；
+        # 否则未配置的 IMAGE/TTS 供应商 live 失败后会得到空静态清单。
+        resolved = "openai_compat"
+    if resolved == "openai_compat":
+        provider_type = getattr(provider, "provider_type", "") or ""
+        static_key = _OPENAI_COMPAT_STATIC_BY_PROVIDER_TYPE.get(
+            provider_type, "openai_chat")
+        raw_models = KNOWN_MODELS.get(static_key, [])
+    else:
+        raw_models = KNOWN_MODELS.get(resolved, [])
     models = []
-    for raw in KNOWN_MODELS.get(resolved, []):
+    for raw in raw_models:
         row = dict(raw)
         model_type = row.get("model_type")
         row["suggested_model_type"] = model_type
@@ -684,31 +737,10 @@ def fetch_provider_models(provider):
     models = []
     truncated = False
 
-    can_live = (
-        provider_type == "LLM"
-        and (resolved_protocol is None
-             or protocol_matches_type(resolved_protocol, "LLM"))
-    )
-    if can_live:
-        try:
-            if resolved_protocol == "anthropic_messages":
-                models, truncated = _live_claude_models(provider)
-            elif resolved_protocol == "gemini_generate":
-                models, truncated = _live_gemini_models(provider)
-            else:
-                models, truncated = _live_openai_models(provider)
-            source = "live"
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("实时拉取模型失败（回退静态/空），provider=%s: %s",
-                           getattr(provider, "pk", "?"), exc)
-            models = []
-            truncated = False
-            source = "static"
-
-    # TTS：仅 OpenRouter 主机且显式 openai_audio_speech 时尝试实时目录；
-    # 404/解析失败/非 OpenRouter 一律回退静态，不影响整体发现。
-    if source == "static" and (
-            provider_type == "TTS" or resolved_protocol == "openai_audio_speech"):
+    # TTS + OpenRouter 特例目录优先（/audio/speech/models 只对 openrouter.ai
+    # 生效；不适用返回 None）。特例失败/不适用再走通用 openai_compat 路径。
+    if provider_type == "TTS" and (
+            resolved_protocol is None or resolved_protocol == "openai_compat"):
         try:
             tts_models = _live_openrouter_tts_models(provider)
             if tts_models is not None:
@@ -716,10 +748,40 @@ def fetch_provider_models(provider):
                 source = "live"
                 truncated = False
         except Exception as exc:  # noqa: BLE001
-            logger.warning("TTS 实时拉取失败（回退静态），provider=%s: %s",
+            logger.warning("TTS 实时拉取失败（回退通用/静态），provider=%s: %s",
                            getattr(provider, "pk", "?"), exc)
             models = []
             source = "static"
+
+    # 通用实时拉取：按「协议家族」而非供应商类型。openai_compat 家族的所有
+    # provider_type 都尝试 GET /models（能力建议三档：上游元数据 / 名称
+    # 启发式 / unknown，前端按 confidence 让用户确认）；其余家族是 LLM 线
+    # 格式（responses / anthropic / gemini），沿用 LLM 判定。
+    if source == "static":
+        if resolved_protocol is None or resolved_protocol == "openai_compat":
+            can_live = True
+        elif resolved_protocol in ("openai_responses", "anthropic_messages",
+                                   "gemini_generate"):
+            can_live = (provider_type == "LLM"
+                        and protocol_matches_type(resolved_protocol, "LLM"))
+        else:
+            # custom 家族实现无标准目录端点，直接静态清单。
+            can_live = False
+        if can_live:
+            try:
+                if resolved_protocol == "anthropic_messages":
+                    models, truncated = _live_claude_models(provider)
+                elif resolved_protocol == "gemini_generate":
+                    models, truncated = _live_gemini_models(provider)
+                else:
+                    models, truncated = _live_openai_models(provider, resolved_protocol)
+                source = "live"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("实时拉取模型失败（回退静态/空），provider=%s: %s",
+                               getattr(provider, "pk", "?"), exc)
+                models = []
+                truncated = False
+                source = "static"
 
     if source == "static":
         models = _static_models(provider, adapter_type, resolved_protocol)
@@ -749,7 +811,9 @@ def _existing_models(provider):
             {
                 "model_name": row["model_name"],
                 "model_type": row["model_type"],
-                "api_protocol": row["api_protocol"] or None,
+                # 读侧与 provider/model 序列化器一致：旧按能力协议名归一。
+                "api_protocol": normalize_protocol(row["api_protocol"]) or (
+                    row["api_protocol"] or None),
                 "is_active": row["is_active"],
             }
             for row in rows
@@ -787,9 +851,17 @@ def _validate_import_item(item, index, provider):
     api_protocol = item.get("api_protocol")
     if api_protocol in (None, ""):
         api_protocol = None
-    elif not isinstance(api_protocol, str) or api_protocol not in PROTOCOLS:
-        raise ModelImportError(
-            "", f"models[{index}].api_protocol 不在支持协议集合中: {api_protocol}")
+    else:
+        raw_protocol = api_protocol
+        write_error = protocol_write_error(raw_protocol)
+        if write_error:
+            raise ModelImportError("unknown_protocol", write_error)
+        api_protocol = (normalize_writable_protocol(api_protocol)
+                        if isinstance(api_protocol, str) else None)
+        if api_protocol is None:
+            raise ModelImportError(
+                "unknown_protocol",
+                f"models[{index}].api_protocol 不在支持协议集合中: {raw_protocol}")
     effective = _effective_protocol(provider, api_protocol)
     if effective and not protocol_matches_type(effective, model_type):
         if api_protocol:

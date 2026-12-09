@@ -282,14 +282,51 @@ def _provider_status(provider, breaker, limiter):
 @api_view(["GET"])
 @permission_classes([IsAdminOnly])
 def supported_adapters(request):
-    """GET /api/ai-gateway/adapters/ — 按能力族列出线协议（厂商名不再作为可选项）。"""
-    from .protocols import PROTOCOLS
+    """GET /api/ai-gateway/adapters/ — 五类协议家族 + 兼容的能力分组视图。
 
+    协议 = API 家族（openai_compat / openai_responses / anthropic_messages /
+    gemini_generate / custom），与能力 model_type 正交；OpenAI 兼容家族一个
+    协议服务 LLM/IMAGE/TTS/VIDEO，端点由模型类型选择。旧前端可继续读
+    `protocols` 能力分组（值已归一为五类实现键）。
+    """
+    from .protocols import MODEL_TYPES, PROTOCOL_FAMILIES, PROTOCOLS
+
+    families = []
+    for family, label in PROTOCOL_FAMILIES.items():
+        implementations = []
+        supported = set()
+        for key, info in PROTOCOLS.items():
+            if info["family"] != family:
+                continue
+            implementations.append({
+                "protocol": key,
+                "label": info["label"],
+                "types": list(info["types"]),
+            })
+            supported.update(info["types"])
+        families.append({
+            "family": family,
+            "label": label,
+            "types": [t for t in MODEL_TYPES if t in supported],
+            "protocols": implementations,
+        })
+
+    # 兼容视图：仍按能力分组（旧前端），协议值已归一为五类实现键。
     groups = {"LLM": [], "IMAGE": [], "TTS": [], "VIDEO": [], "CUSTOM": []}
-    for key, info in PROTOCOLS.items():
-        family = info["family"] or "CUSTOM"
-        groups.setdefault(family, []).append({"protocol": key, "label": info["label"]})
-    return Response({"count": len(PROTOCOLS), "protocols": groups})
+    for family in families:
+        for impl in family["protocols"]:
+            if family["family"] == "custom":
+                groups["CUSTOM"].append(
+                    {"protocol": impl["protocol"], "label": impl["label"]})
+                continue
+            for model_type in impl["types"]:
+                groups[model_type].append(
+                    {"protocol": impl["protocol"], "label": impl["label"]})
+    return Response({
+        "count": len(families),
+        "families": families,
+        "protocols": groups,
+    })
 
 
 @api_view(["GET"])

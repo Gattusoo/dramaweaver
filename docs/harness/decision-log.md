@@ -38,6 +38,7 @@
 | D-029 | 会话交接六子项裁决：已具备（Stop hook/月度复盘/幂等）；不采纳（质量文档双源、禁用实验无基准集、高吞吐前提不成立且与 R8 冲突） |
 | D-030 | 能力优先路由：候选模型按 `model_type` 匹配，`provider_type` 只作默认/展示；拒绝按供应商/厂商拆分 |
 | D-031 | 协议优先适配器：协议为唯一分发维度，厂商名只作兼容别名；参数用契约声明而非逐模型硬编码 |
+| D-034 | 五类协议家族：协议=API 家族、与能力 `model_type` 正交；OpenAI 兼容一协议服务四类能力，旧按能力协议名降为别名 |
 
 ## 2026-11-29 建立经验库与首轮决策
 
@@ -259,6 +260,14 @@
 - **影响**：`apps/ai_gateway/protocols.py`、`adapters.py`、`parameters.py`、`model_catalog.py`、`gateway.py`；`2026-12-03-backend-provider-model-capability` P3/P4。
 - **后续**：无契约模型行为保持不变；若上游无法提供可核实的参数元数据，保持缺席而非猜测。
 
+### D-034 五类协议家族：协议=API 家族、与能力 model_type 正交（取代 D-031 的按能力拆协议部分）
+
+- **决策**：协议注册表收敛为五类 API 家族：`openai_compat`（OpenAI 兼容）/ `openai_responses` / `anthropic_messages` / `gemini_generate` / `custom`（厂商专有实现，单能力）。协议描述「请求长什么样、路径怎么拼、怎么鉴权」，与能力 `model_type`（LLM/IMAGE/TTS/VIDEO）正交；`openai_compat` 一个协议服务四类能力，适配器按请求能力分派到 chat/images/audio/videos 端点，路径可用 `protocol_config` 覆盖。原按能力拆分的协议名（`openai_chat` / `openai_images` / `openai_audio_speech` / `openai_videos` / `custom_openai`）降级为写入别名，读侧归一为 `openai_compat`；模型级协议覆盖只在需要偏离供应商默认时使用，不再是混合模态供应商的必填项。`PROTOCOLS` 的 `family` 改为五族分组，`types` 声明支持的能力集合；`/api/ai-gateway/adapters/` 返回 `families` 五族视图并保留旧 `protocols` 能力分组兼容。`custom` 仅作家族分组键，不可作为可写 `api_protocol`（写入返回 `unknown_protocol`，须选具体实现）；`protocol_config` 仅在生效协议为 `openai_compat` 时非空，切换协议须显式清空存量配置（旧 `adapter_type` 别名参与生效协议解析）。
+- **理由**：用户 2026-12-07 明确纠正——协议不应按 LLM/TTS/IMAGE/VIDEO 分别指定；一个 OpenAI 兼容聚合供应商（如 agnes/openrouter）应配一次协议，模型只标 `model_type`。对标 Magpie（yetone/magpie）：网关把 OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini 作为线格式家族并互相翻译，模型以 `provider/model` 寻址，模态是模型元数据而非协议维度；自定义端点必须是 OpenAI/Anthropic 兼容 URL 或插件实现。按能力拆协议会让同一供应商的混合模型被迫逐模型配置，与 D-030 能力优先路由（按 `model_type` 过滤）重复且冲突。
+- **被拒替代**：①保留按能力协议名、靠前端隐藏——契约仍然错误且模型数据迁移不可控；②让 `provider_type` 决定协议（回到厂商/类型拆分，违反 D-030）；③把 `openai_responses`/`anthropic`/`gemini` 也扩成四能力（这些原生 API 没有四类端点，会制造假承诺）。
+- **影响**：`apps/ai_gateway/protocols.py`、`adapters.py`、`serializers.py`、`model_catalog.py`、`views.py`、`probe.py` 与对应测试；MVP change tasks 与 spec delta；`2026-12-03-backend-provider-model-capability` 的协议契约 delta 解冻后按本条修订。前端 `shortplayweb` 的协议下拉需迁移到 `families`（跨仓，另行立项）。
+- **后续**：旧数据不强制迁移（读侧别名归一）；真实 TTS 多次回归（2026-12-07，OpenRouter `heygen/heygen-voice-1-turbo:free`，`openai_compat` 分派），ffprobe 9.0.2 复核输出 `wav/pcm_s16le/24000Hz/mono/16bit`（ledger 35/36 行）。fresh-eyes 审查首轮 BLOCK（custom 族名可写歧义、读侧归一不一致、`protocol_config` 状态不变量、Scenario 测试缺口），已修复并补测（见 MVP change `design.md` 审查记录）。`openai_responses`/`anthropic_messages`/`gemini_generate` 的真实上游调用仍按台账 12-20 截止验证。
+
 ---
 
 ## 拒绝/暂缓清单
@@ -325,3 +334,4 @@
 - **v0.7（2026-12-05）**：新增 D-021（fresh-eyes spec 审查流程固化到 `docs/engineering/spec-review-process.md` 与 SPEC-005 提示）。
 - **v0.8（2026-12-06）**：新增 D-022（模糊需求先质询后立项，CLAUDE.md 新增 R0；同日归档 harness P0-1/P1-1/P1-2/change-set 四变更并同步主计划）。
 - **v0.9（2026-12-06）**：新增 D-030（能力优先路由，拒绝按供应商/厂商拆分）与 D-031（协议优先适配器与参数契约，拒绝逐模型硬编码）；由 `2026-12-03-backend-provider-model-capability` 实施引出。
+- **v0.11（2026-12-07）**：新增 D-034（五类协议家族：协议=API 家族、与 `model_type` 正交；OpenAI 兼容一协议服务四类能力，旧按能力协议名降为别名；取代 D-031 的按能力拆协议部分）。

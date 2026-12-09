@@ -7,6 +7,7 @@ import httpx
 from django.test import SimpleTestCase
 
 from apps.ai_gateway.adapters import (
+    AgnesVideoAdapter,
     ClaudeLLMAdapter,
     GeminiGenerateAdapter,
     OpenAICompatImageAdapter,
@@ -18,7 +19,13 @@ from apps.ai_gateway.adapters import (
     clean_gemini_schema,
 )
 from apps.ai_gateway.errors import AIGatewayError
-from apps.ai_gateway.protocols import PROTOCOL_ALIASES, PROTOCOLS
+from apps.ai_gateway.protocols import (
+    PROTOCOL_ALIASES,
+    PROTOCOL_FAMILIES,
+    PROTOCOLS,
+    normalize_protocol,
+    protocol_matches_type,
+)
 from apps.ai_gateway.tests.test_adapter_real import (
     _ClientPatcher,
     _json_response,
@@ -38,16 +45,69 @@ class _Model:
 
 class ProtocolRegistryTests(SimpleTestCase):
     def test_protocols_and_aliases(self):
+        # 五类协议：openai_compat / openai_responses / anthropic_messages /
+        # gemini_generate / custom（厂商专有实现）。
         for protocol in (
-            "openai_chat", "openai_responses", "anthropic_messages",
-            "gemini_generate", "openai_images", "comfyui_workflow", "bfl_async",
-            "openai_audio_speech", "azure_speech", "cosyvoice_http",
-            "edge_speech", "minimax_t2a", "openai_videos", "kling_async",
-            "hailuo_async", "custom_openai",
+            "openai_compat", "openai_responses", "anthropic_messages",
+            "gemini_generate", "comfyui_workflow", "bfl_async",
+            "azure_speech", "cosyvoice_http",
+            "edge_speech", "minimax_t2a", "kling_async",
+            "hailuo_async", "agnes_video",
         ):
             self.assertIn(protocol, PROTOCOLS)
-        self.assertEqual(PROTOCOL_ALIASES["gemini"], "openai_chat")
+        # 旧按能力拆分的 OpenAI 协议名只作别名，不再进入注册表。
+        for legacy in ("openai_chat", "openai_images", "openai_audio_speech",
+                       "openai_videos", "custom_openai"):
+            self.assertNotIn(legacy, PROTOCOLS)
+            self.assertEqual(PROTOCOL_ALIASES[legacy], "openai_compat")
+        self.assertEqual(PROTOCOL_ALIASES["gemini"], "openai_compat")
         self.assertEqual(PROTOCOL_ALIASES["claude"], "anthropic_messages")
+        # custom 是家族分组键，不是旧别名；读侧不静默归一为 openai_compat。
+        self.assertIsNone(normalize_protocol("custom"))
+        # 五族分组键；custom 族下每个实现只声明一种能力。
+        self.assertEqual(set(PROTOCOL_FAMILIES), {
+            "openai_compat", "openai_responses", "anthropic_messages",
+            "gemini_generate", "custom"})
+        for key, info in PROTOCOLS.items():
+            self.assertIn(info["family"], PROTOCOL_FAMILIES, key)
+            if info["family"] == "custom":
+                self.assertEqual(len(info["types"]), 1, key)
+                for other in ("LLM", "IMAGE", "TTS", "VIDEO"):
+                    self.assertEqual(
+                        protocol_matches_type(key, other),
+                        other in info["types"], (key, other))
+
+    def test_provider_openai_compat_serves_mixed_models_without_model_protocol(self):
+        # Scenario：provider 级 openai_compat + 模型 api_protocol 为空，
+        # 四类能力各自分派到对应适配器，模型无需逐模型指定协议。
+        provider = _Provider("https://agg.example/v1", adapter_type="")
+        provider.provider_type = "LLM"
+        provider.api_protocol = "openai_compat"
+        cases = [
+            ("LLM", OpenAICompatLLMAdapter),
+            ("IMAGE", OpenAICompatImageAdapter),
+            ("TTS", OpenAICompatTTSAdapter),
+            ("VIDEO", OpenAIVideosAdapter),
+        ]
+        for model_type, cls in cases:
+            model = _Model(f"m-{model_type.lower()}", model_type)  # api_protocol=None
+            self.assertIsNone(model.api_protocol)
+            self.assertIsInstance(build_adapter(provider, model=model), cls)
+
+    def test_no_protocol_defaults_to_openai_compat_for_all_types(self):
+        # Scenario：无显式协议、无 adapter_type 时，四类能力默认均 openai_compat。
+        provider = _Provider("https://x.example/v1", adapter_type="")
+        cases = [
+            ("LLM", OpenAICompatLLMAdapter),
+            ("IMAGE", OpenAICompatImageAdapter),
+            ("TTS", OpenAICompatTTSAdapter),
+            ("VIDEO", OpenAIVideosAdapter),
+        ]
+        for model_type, cls in cases:
+            model = _Model(f"d-{model_type.lower()}", model_type)
+            adapter = build_adapter(provider, model=model)
+            self.assertIsInstance(adapter, cls, model_type)
+            self.assertEqual(adapter.protocol, "openai_compat", model_type)
 
     def test_same_openai_chat_serves_multiple_vendors(self):
         for adapter_type in ("openai", "deepseek", "qwen", "moonshot", "groq"):
@@ -55,7 +115,7 @@ class ProtocolRegistryTests(SimpleTestCase):
             provider.provider_type = "LLM"
             adapter = build_adapter(provider)
             self.assertIsInstance(adapter, OpenAICompatLLMAdapter, adapter_type)
-            self.assertEqual(adapter.protocol, "openai_chat")
+            self.assertEqual(adapter.protocol, "openai_compat")
 
     def test_model_protocol_overrides_provider(self):
         provider = _Provider("https://x.example/v1", adapter_type="openai")
@@ -63,7 +123,16 @@ class ProtocolRegistryTests(SimpleTestCase):
         model = _Model("img-1", "IMAGE", api_protocol="openai_images")
         adapter = build_adapter(provider, model=model)
         self.assertIsInstance(adapter, OpenAICompatImageAdapter)
-        self.assertEqual(adapter.protocol, "openai_images")
+        self.assertEqual(adapter.protocol, "openai_compat")
+
+    def test_agnes_video_protocol_dispatches_custom_video_adapter(self):
+        provider = _Provider("https://api.agnes-ai.cn/v1", adapter_type="")
+        provider.provider_type = "VIDEO"
+        model = _Model("agnes-video-2.5-flash", "VIDEO",
+                       api_protocol="agnes_video")
+        adapter = build_adapter(provider, model=model)
+        self.assertIsInstance(adapter, AgnesVideoAdapter)
+        self.assertEqual(adapter.protocol, "agnes_video")
 
     def test_aggregator_mixed_modal_protocols(self):
         provider = _Provider("https://agg.example/v1", adapter_type="openai")
@@ -78,11 +147,28 @@ class ProtocolRegistryTests(SimpleTestCase):
             self.assertIsInstance(build_adapter(provider, model=model), cls)
 
     def test_capability_mismatch_rejected(self):
-        provider = _Provider("https://x.example/v1", adapter_type="openai")
+        # OpenAI 兼容协议服务全部四类能力；用仅支持 LLM 的协议构造 TTS 调用才不匹配。
+        provider = _Provider("https://x.example/v1", adapter_type="claude")
         provider.provider_type = "LLM"
-        with self.assertRaises(AIGatewayError) as ctx:
-            build_adapter(provider, capability="TTS")
+        with patch("apps.ai_gateway.adapters.safe_post") as safe_post:
+            with self.assertRaises(AIGatewayError) as ctx:
+                build_adapter(provider, capability="TTS")
+            safe_post.assert_not_called()
         self.assertIn("protocol_capability_mismatch", str(ctx.exception))
+
+    def test_custom_implementations_reject_other_capabilities(self):
+        custom = [key for key, info in PROTOCOLS.items()
+                  if info["family"] == "custom"]
+        self.assertTrue(custom)
+        with patch("apps.ai_gateway.adapters.safe_post") as safe_post:
+            for key in custom:
+                provider = _Provider("https://x.example/v1")
+                provider.provider_type = "LLM"
+                provider.api_protocol = key
+                with self.assertRaises(AIGatewayError, msg=key) as ctx:
+                    build_adapter(provider, capability="LLM")
+                self.assertIn("protocol_capability_mismatch", str(ctx.exception), key)
+            safe_post.assert_not_called()
 
     def test_unknown_protocol_rejected(self):
         provider = _Provider("https://x.example/v1", adapter_type="openai")
@@ -352,6 +438,383 @@ class OpenAIVideosAdapterTests(SimpleTestCase):
                 {"model": "sora-2", "prompt": "p"}, wait=True)
         self.assertEqual(result["video_bytes"], b"MP4DATA")
         self.assertEqual(result["duration_seconds"], 4)
+
+
+class AgnesVideoAdapterTests(SimpleTestCase):
+    def _adapter(self, base_url="https://api.agnes-ai.cn/v1"):
+        model = _Model("agnes-video-2.5-flash", "VIDEO", "agnes_video")
+        return AgnesVideoAdapter(_Provider(base_url), model=model)
+
+    def test_submit_json_keyframe_whitelist(self):
+        seen = {}
+
+        def handler(request):
+            seen["path"] = request.url.path
+            seen["content_type"] = request.headers.get("content-type", "")
+            seen["body"] = json.loads(request.content)
+            return _json_response({"id": "task_1", "seconds": "5"})
+
+        with _ClientPatcher(handler):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png",
+                {"model": "agnes-video-2.5-flash", "prompt": "p", "duration": 4},
+                wait=False)
+        body = seen["body"]
+        self.assertEqual(seen["path"], "/v1/videos")
+        self.assertIn("application/json", seen["content_type"])
+        self.assertEqual(body["model"], "agnes-video-2.5-flash")
+        self.assertEqual(body["prompt"], "p")
+        self.assertEqual(body["mode"], "keyframe")
+        self.assertEqual(body["first_frame"], "https://cdn.example/shot.png")
+        self.assertEqual(body["seconds"], "4")
+        self.assertFalse(
+            {"input_reference", "image_url", "image_urls", "first_frame_image",
+             "size", "quality"} & set(body))
+        self.assertTrue(result["pending"])
+        self.assertEqual(result["task_id"], "task_1")
+
+    def test_text_mode_without_image(self):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return _json_response({"id": "task_2"})
+
+        with _ClientPatcher(handler):
+            self._adapter().image_to_video(
+                "", {"prompt": "p"}, wait=False)
+        self.assertEqual(seen["body"]["mode"], "text")
+        self.assertNotIn("first_frame", seen["body"])
+        self.assertNotIn("last_frame", seen["body"])
+
+    def test_last_frame_mapping(self):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return _json_response({"id": "task_3"})
+
+        with _ClientPatcher(handler):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png",
+                {"prompt": "p", "last_frame_image": "https://cdn.example/end.png"},
+                wait=False)
+        self.assertEqual(seen["body"]["mode"], "keyframe")
+        self.assertEqual(seen["body"]["last_frame"], "https://cdn.example/end.png")
+
+    def test_empty_prompt_default_and_duration_clamp(self):
+        seen = []
+
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return _json_response({"id": f"task_{len(seen)}"})
+
+        with _ClientPatcher(handler):
+            adapter = self._adapter()
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png",
+                {"prompt": "  ", "duration": 3}, wait=False)
+            self.assertTrue(seen[-1]["prompt"])
+            self.assertEqual(seen[-1]["seconds"], "4")
+            warn = result["_param_warnings"][0]
+            self.assertEqual((warn["code"], warn["param"], warn["effective"]),
+                             ("param_invalid", "duration", 4))
+
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png",
+                {"prompt": "p", "duration": 20}, wait=False)
+            self.assertEqual(seen[-1]["seconds"], "12")
+            self.assertEqual(result["_param_warnings"][0]["effective"], 12)
+
+            for requested in (0, -5):
+                result = adapter.image_to_video(
+                    "https://cdn.example/shot.png",
+                    {"prompt": "p", "duration": requested}, wait=False)
+                self.assertEqual(seen[-1]["seconds"], "4")
+                self.assertEqual(result["_param_warnings"][0]["effective"], 4)
+
+    def test_duration_missing_or_non_numeric(self):
+        seen = []
+
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return _json_response({"id": f"task_{len(seen)}"})
+
+        with _ClientPatcher(handler):
+            adapter = self._adapter()
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"}, wait=False)
+            self.assertNotIn("seconds", seen[-1])
+            self.assertEqual(result["_param_warnings"], [])
+
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png",
+                {"prompt": "p", "duration": "abc"}, wait=False)
+            self.assertNotIn("seconds", seen[-1])
+            self.assertEqual(result["_param_warnings"][0]["code"], "param_invalid")
+            self.assertIsNone(result["_param_warnings"][0]["effective"])
+
+            result = adapter.image_to_video(
+                "https://cdn.example/shot.png",
+                {"prompt": "p", "duration": 5}, wait=False)
+            self.assertEqual(seen[-1]["seconds"], "5")
+            self.assertEqual(result["_param_warnings"], [])
+
+    def test_invalid_image_url_rejected_before_upstream(self):
+        with (
+            patch("apps.ai_gateway.adapters.safe_post") as safe_post,
+            self.assertRaises(ValueError),
+        ):
+            self._adapter().image_to_video(
+                "/media/shot.png", {"prompt": "p"}, wait=False)
+        safe_post.assert_not_called()
+
+    def test_task_id_fallback_and_unsafe_id(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"task_id": "task_ok"})
+
+        with _ClientPatcher(handler):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"}, wait=False)
+        self.assertEqual(result["task_id"], "task_ok")
+        self.assertEqual(paths, ["/v1/videos"])
+
+        paths.clear()
+
+        def unsafe_handler(request):
+            paths.append(request.url.path)
+            return _json_response({"id": "../evil"})
+
+        with _ClientPatcher(unsafe_handler), self.assertRaises(RuntimeError):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"}, wait=False)
+        self.assertEqual(paths, ["/v1/videos"])
+
+    def test_poll_queued_in_progress_completed_downloads_bytes(self):
+        states = iter([
+            {"status": "queued"},
+            {"status": "in_progress"},
+            {"status": "completed", "seconds": "5"},
+        ])
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.method == "POST":
+                return _json_response({"id": "task_4"})
+            if request.url.path == "/v1/videos/task_4/content":
+                return httpx.Response(200, content=b"MP4DATA", request=request)
+            return _json_response(next(states))
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "5"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p", "duration": 4})
+        self.assertEqual(result["video_bytes"], b"MP4DATA")
+        self.assertEqual(result["duration_seconds"], 5.0)
+        self.assertEqual(result["task_id"], "task_4")
+        self.assertEqual(result["url"], "")
+        self.assertIn("/v1/videos/task_4/content", paths)
+
+    def test_poll_failed_stops_before_content(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.method == "POST":
+                return _json_response({"id": "task_5"})
+            return _json_response({"status": "failed", "error": {"message": "boom"}})
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "5"}),
+            _ClientPatcher(handler),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertIn("生成失败", str(ctx.exception))
+        self.assertNotIn("/v1/videos/task_5/content", paths)
+        self.assertEqual(paths.count("/v1/videos"), 1)
+
+    def test_poll_cancelled_expired_unknown(self):
+        for raw_status in ("cancelled", "canceled", "expired"):
+            def handler(request, raw=raw_status):
+                if request.method == "POST":
+                    return _json_response({"id": "task_6"})
+                return _json_response({"status": raw})
+
+            with (
+                patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                        "AGNES_VIDEO_POLL_CEILING": "5"}),
+                _ClientPatcher(handler),
+                self.assertRaises(RuntimeError, msg=raw_status),
+            ):
+                self._adapter().image_to_video(
+                    "https://cdn.example/shot.png", {"prompt": "p"})
+
+        poll_count = {"n": 0}
+
+        def unknown_then_ok(request):
+            if request.method == "POST":
+                return _json_response({"id": "task_7"})
+            if request.url.path.endswith("/content"):
+                return httpx.Response(200, content=b"MP4", request=request)
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                return _json_response({"status": "mystery"})
+            return _json_response({"status": "completed", "seconds": "5"})
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "5"}),
+            _ClientPatcher(unknown_then_ok),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(result["video_bytes"], b"MP4")
+        self.assertEqual(poll_count["n"], 2)
+
+    def test_missing_invalid_seconds_zero(self):
+        def handler(request):
+            if request.method == "POST":
+                return _json_response({"id": "task_8"})
+            if request.url.path.endswith("/content"):
+                return httpx.Response(200, content=b"MP4", request=request)
+            return _json_response({"status": "completed"})
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "5"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(result["duration_seconds"], 0.0)
+
+    def test_seconds_poll_fallback(self):
+        def handler(request):
+            if request.method == "POST":
+                return _json_response({"id": "task_9"})
+            if request.url.path.endswith("/content"):
+                return httpx.Response(200, content=b"MP4", request=request)
+            return _json_response({"status": "completed", "seconds": "8"})
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "5"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(result["duration_seconds"], 8.0)
+
+    def test_metadata_url_not_fetched(self):
+        urls = []
+
+        def handler(request):
+            urls.append(str(request.url))
+            if request.method == "POST":
+                return _json_response({"id": "task_10"})
+            if request.url.path.endswith("/content"):
+                return httpx.Response(200, content=b"MP4", request=request)
+            return _json_response({
+                "status": "completed", "seconds": "5",
+                "metadata": {"url": "https://evil.example/steal.mp4"},
+            })
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "5"}),
+            _ClientPatcher(handler),
+        ):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(result["video_bytes"], b"MP4")
+        self.assertFalse(any("evil.example" in url for url in urls))
+
+    def test_create_http_error_no_retry(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"error": "boom"}, 500)
+
+        with _ClientPatcher(handler), self.assertRaises(httpx.HTTPStatusError):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(paths, ["/v1/videos"])
+
+    def test_create_429_no_retry(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"error": "rate limited"}, 429)
+
+        with _ClientPatcher(handler), self.assertRaises(httpx.HTTPStatusError):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(paths, ["/v1/videos"])
+
+    def test_poll_429_no_resubmit(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.method == "POST":
+                return _json_response({"id": "task_11"})
+            return _json_response({"error": "rate limited"}, 429)
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "5"}),
+            _ClientPatcher(handler),
+            self.assertRaises(httpx.HTTPStatusError),
+        ):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(paths.count("/v1/videos"), 1)
+        self.assertFalse(any(path.endswith("/content") for path in paths))
+
+    def test_poll_timeout(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            if request.method == "POST":
+                return _json_response({"id": "task_12"})
+            return _json_response({"status": "in_progress"})
+
+        with (
+            patch.dict(os.environ, {"AGNES_VIDEO_POLL_INTERVAL": "0",
+                                    "AGNES_VIDEO_POLL_CEILING": "-1"}),
+            _ClientPatcher(handler),
+            self.assertRaises(TimeoutError),
+        ):
+            self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"})
+        self.assertEqual(paths, ["/v1/videos"])
+
+    def test_wait_false_submit_only(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return _json_response({"id": "task_13"})
+
+        with _ClientPatcher(handler):
+            result = self._adapter().image_to_video(
+                "https://cdn.example/shot.png", {"prompt": "p"}, wait=False)
+        self.assertTrue(result["pending"])
+        self.assertEqual(result["task_id"], "task_13")
+        self.assertEqual(paths, ["/v1/videos"])
 
 
 class ClaudeJoinUrlTests(SimpleTestCase):

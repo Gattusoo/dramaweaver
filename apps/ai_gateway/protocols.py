@@ -8,78 +8,97 @@ from urllib.parse import unquote
 
 MODEL_TYPES = ("LLM", "IMAGE", "TTS", "VIDEO")
 
-# protocol -> {family, label, path_uses_model}
-# family=None 表示可跨能力族的 OpenAI 兼容兜底（按请求能力映射路径）。
+# 五类线协议家族（协议 = API 家族；与能力 model_type 正交，不按模态拆协议）：
+# - openai_compat：一个协议服务四类能力，端点由 model_type 选择
+#   （chat/completions、images/generations、audio/speech、videos），
+#   路径可用 AIProvider.protocol_config 覆盖（吸收原 custom_openai 兜底）。
+# - openai_responses / anthropic_messages / gemini_generate：LLM 线格式。
+# - custom：厂商专有实现（单能力），按实现登记。
+# protocol -> {family, label, types, path_uses_model}
 PROTOCOLS = {
-    # LLM
-    "openai_chat": {"family": "LLM", "label": "OpenAI Chat Completions",
-                    "path_uses_model": False},
-    "openai_responses": {"family": "LLM", "label": "OpenAI Responses",
-                         "path_uses_model": False},
-    "anthropic_messages": {"family": "LLM", "label": "Anthropic Messages",
-                           "path_uses_model": False},
-    "gemini_generate": {"family": "LLM", "label": "Gemini generateContent",
-                        "path_uses_model": True},
-    # IMAGE
-    "openai_images": {"family": "IMAGE", "label": "OpenAI Images",
-                      "path_uses_model": False},
-    "comfyui_workflow": {"family": "IMAGE", "label": "ComfyUI Workflow",
-                         "path_uses_model": False},
-    "bfl_async": {"family": "IMAGE", "label": "BFL Async",
-                  "path_uses_model": False},
-    # TTS
-    "openai_audio_speech": {"family": "TTS", "label": "OpenAI Audio Speech",
-                            "path_uses_model": False},
-    "azure_speech": {"family": "TTS", "label": "Azure Speech",
-                     "path_uses_model": False},
-    "cosyvoice_http": {"family": "TTS", "label": "CosyVoice HTTP",
-                       "path_uses_model": False},
-    "edge_speech": {"family": "TTS", "label": "Edge Speech",
-                    "path_uses_model": False},
-    "minimax_t2a": {"family": "TTS", "label": "MiniMax T2A",
-                    "path_uses_model": False},
-    # VIDEO
-    "openai_videos": {"family": "VIDEO", "label": "OpenAI Videos",
-                      "path_uses_model": False},
-    "kling_async": {"family": "VIDEO", "label": "Kling Async",
-                    "path_uses_model": False},
-    "hailuo_async": {"family": "VIDEO", "label": "Hailuo Async",
-                     "path_uses_model": False},
-    # 兜底
-    "custom_openai": {"family": None, "label": "Custom OpenAI-compatible",
-                      "path_uses_model": False},
+    "openai_compat": {
+        "family": "openai_compat",
+        "label": "OpenAI 兼容（Chat/Images/Audio/Videos）",
+        "types": ("LLM", "IMAGE", "TTS", "VIDEO"),
+        "path_uses_model": False,
+    },
+    "openai_responses": {"family": "openai_responses", "label": "OpenAI Responses",
+                         "types": ("LLM",), "path_uses_model": False},
+    "anthropic_messages": {"family": "anthropic_messages",
+                           "label": "Anthropic 兼容（Messages）",
+                           "types": ("LLM",), "path_uses_model": False},
+    "gemini_generate": {"family": "gemini_generate",
+                        "label": "Gemini 兼容（generateContent）",
+                        "types": ("LLM",), "path_uses_model": True},
+    # 自定义协议（厂商专有实现，单能力）
+    "comfyui_workflow": {"family": "custom", "label": "ComfyUI Workflow",
+                         "types": ("IMAGE",), "path_uses_model": False},
+    "bfl_async": {"family": "custom", "label": "BFL Async",
+                  "types": ("IMAGE",), "path_uses_model": False},
+    "azure_speech": {"family": "custom", "label": "Azure Speech",
+                     "types": ("TTS",), "path_uses_model": False},
+    "cosyvoice_http": {"family": "custom", "label": "CosyVoice HTTP",
+                       "types": ("TTS",), "path_uses_model": False},
+    "edge_speech": {"family": "custom", "label": "Edge Speech",
+                    "types": ("TTS",), "path_uses_model": False},
+    "minimax_t2a": {"family": "custom", "label": "MiniMax T2A",
+                    "types": ("TTS",), "path_uses_model": False},
+    "kling_async": {"family": "custom", "label": "Kling Async",
+                    "types": ("VIDEO",), "path_uses_model": False},
+    "hailuo_async": {"family": "custom", "label": "Hailuo Async",
+                     "types": ("VIDEO",), "path_uses_model": False},
+    "agnes_video": {"family": "custom", "label": "Agnes Video（JSON）",
+                    "types": ("VIDEO",), "path_uses_model": False},
 }
 
-# 旧 adapter_type -> 协议（只保留既有别名，不新增）。
+# 五类协议家族（UI 分组/契约）；custom 下挂厂商专有实现。
+PROTOCOL_FAMILIES = {
+    "openai_compat": "OpenAI 兼容",
+    "openai_responses": "OpenAI Responses",
+    "anthropic_messages": "Anthropic 兼容",
+    "gemini_generate": "Gemini 兼容",
+    "custom": "自定义协议",
+}
+
+# 旧协议名 / 厂商名 -> 五类协议（只保留既有别名，不新增厂商路径）。
+# 原按能力拆分的 OpenAI 系协议名统一归一为 openai_compat（读侧兼容旧数据）。
 PROTOCOL_ALIASES = {
-    "openai": "openai_chat",
-    "deepseek": "openai_chat",
-    "qwen": "openai_chat",
-    "sensenova": "openai_chat",
-    "zhipu": "openai_chat",
-    "kimi": "openai_chat",
-    "moonshot": "openai_chat",
-    "wenxin": "openai_chat",
-    "doubao": "openai_chat",
-    "hunyuan": "openai_chat",
-    "minimax": "openai_chat",
-    "gemini": "openai_chat",  # 旧 Gemini 走 OpenAI 兼容端点
-    "ollama": "openai_chat",
-    "siliconflow": "openai_chat",
-    "openrouter": "openai_chat",
-    "groq": "openai_chat",
-    "custom_openai": "custom_openai",
+    # 旧 OpenAI 系协议名（按能力拆分）→ 统一家族
+    "openai_chat": "openai_compat",
+    "openai_completions": "openai_compat",
+    "openai_images": "openai_compat",
+    "openai_audio_speech": "openai_compat",
+    "openai_videos": "openai_compat",
+    "custom_openai": "openai_compat",
+    # 厂商别名（OpenAI 兼容）
+    "openai": "openai_compat",
+    "deepseek": "openai_compat",
+    "qwen": "openai_compat",
+    "sensenova": "openai_compat",
+    "zhipu": "openai_compat",
+    "kimi": "openai_compat",
+    "moonshot": "openai_compat",
+    "wenxin": "openai_compat",
+    "doubao": "openai_compat",
+    "hunyuan": "openai_compat",
+    "minimax": "openai_compat",
+    "gemini": "openai_compat",  # 旧 Gemini 走 OpenAI 兼容端点
+    "ollama": "openai_compat",
+    "siliconflow": "openai_compat",
+    "openrouter": "openai_compat",
+    "groq": "openai_compat",
+    # 厂商别名（其他家族实现）
     "claude": "anthropic_messages",
-    "dall_e": "openai_images",
-    "seedream": "openai_images",
-    "jimeng": "openai_images",
-    "custom_openai_image": "openai_images",
+    "dall_e": "openai_compat",
+    "seedream": "openai_compat",
+    "jimeng": "openai_compat",
+    "custom_openai_image": "openai_compat",
     "sd_comfyui": "comfyui_workflow",
     "comfyui": "comfyui_workflow",
     "flux": "bfl_async",
-    "openai_tts": "openai_audio_speech",
-    "volcengine_doubao": "openai_audio_speech",
-    "custom_openai_tts": "openai_audio_speech",
+    "openai_tts": "openai_compat",
+    "volcengine_doubao": "openai_compat",
+    "custom_openai_tts": "openai_compat",
     "azure_tts": "azure_speech",
     "cosyvoice": "cosyvoice_http",
     "edge_tts": "edge_speech",
@@ -89,20 +108,20 @@ PROTOCOL_ALIASES = {
     "hailuo": "hailuo_async",
 }
 
-# 协议解析失败时按请求能力回退（与改造前适配器默认一致）。
+# 协议解析失败时按请求能力回退（五类家族默认均为 OpenAI 兼容）。
 RUNTIME_DEFAULT_BY_TYPE = {
-    "LLM": "openai_chat",
-    "IMAGE": "openai_images",
-    "TTS": "cosyvoice_http",
-    "VIDEO": "kling_async",
+    "LLM": "openai_compat",
+    "IMAGE": "openai_compat",
+    "TTS": "openai_compat",
+    "VIDEO": "openai_compat",
 }
 
-# OpenAI 兼容目录里的模型按类型建议的协议（聚合供应商同 base_url）。
+# OpenAI 兼容目录里的模型按类型建议的协议（统一家族，端点由类型选择）。
 OPENAI_COMPAT_BY_TYPE = {
-    "LLM": "openai_chat",
-    "IMAGE": "openai_images",
-    "TTS": "openai_audio_speech",
-    "VIDEO": "openai_videos",
+    "LLM": "openai_compat",
+    "IMAGE": "openai_compat",
+    "TTS": "openai_compat",
+    "VIDEO": "openai_compat",
 }
 
 _PATH_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -175,46 +194,88 @@ def custom_openai_path(protocol_config, key):
     return CUSTOM_OPENAI_DEFAULT_PATHS[key]
 
 
+def normalize_protocol(protocol):
+    """协议标识归一：旧名/厂商别名 → 五类协议实现键；未知返回 None。"""
+    if not isinstance(protocol, str):
+        return None
+    value = protocol.strip().lower()
+    if not value:
+        return None
+    if value in PROTOCOLS:
+        return value
+    return PROTOCOL_ALIASES.get(value)
+
+
+def protocol_write_error(protocol):
+    """写侧协议校验：返回拒绝原因，None 表示可写。
+
+    ``custom`` 是家族分组键而非协议实现，直接写会与具体实现产生歧义；
+    必须选择实现（comfyui_workflow / azure_speech / ...）。旧按能力名仍可写。
+    """
+    if not isinstance(protocol, str):
+        return None
+    value = protocol.strip().lower()
+    if not value:
+        return None
+    if value in PROTOCOL_FAMILIES and value not in PROTOCOLS:
+        implementations = sorted(
+            key for key, info in PROTOCOLS.items() if info["family"] == value)
+        return (f"{value} 是协议家族分组，不是可写协议；"
+                f"请选择具体实现: {', '.join(implementations)}")
+    return None
+
+
+def normalize_writable_protocol(protocol):
+    """写侧归一：未知协议或家族分组键返回 None；其余走 normalize_protocol。"""
+    if protocol_write_error(protocol):
+        return None
+    return normalize_protocol(protocol)
+
+
 def is_supported_protocol(protocol):
-    return isinstance(protocol, str) and protocol in PROTOCOLS
+    return normalize_protocol(protocol) is not None
 
 
 def protocol_family(protocol):
-    info = PROTOCOLS.get(protocol)
+    info = PROTOCOLS.get(normalize_protocol(protocol))
     return info["family"] if info else None
 
 
 def protocol_matches_type(protocol, model_type):
-    """协议是否属于该模型能力族；custom_openai 为跨族兜底。"""
-    info = PROTOCOLS.get(protocol)
-    if info is None:
-        return False
-    family = info["family"]
-    return family is None or family == model_type
+    """协议家族声明的能力集合是否包含该模型类型（协议与能力正交）。"""
+    info = PROTOCOLS.get(normalize_protocol(protocol))
+    return bool(info and model_type in info["types"])
+
+
+def resolve_provider_protocol_from_values(api_protocol, adapter_type):
+    """按 provider 级字段值解析协议（写侧校验不依赖模型实例）。"""
+    configured = api_protocol.strip() if isinstance(api_protocol, str) else ""
+    if configured:
+        return normalize_protocol(configured)
+    alias = adapter_type.strip() if isinstance(adapter_type, str) else ""
+    return normalize_protocol(alias)
 
 
 def resolve_provider_protocol(provider):
     """provider.api_protocol → 旧 adapter_type 别名；无配置返回 None。
 
     显式写了非法协议时不静默回退别名，返回 None（写入路径应已拒绝）。
+    旧名/厂商别名统一归一为五类协议实现键。
     """
-    configured = getattr(provider, "api_protocol", None)
-    if configured:
-        configured = str(configured).strip()
-        if configured:
-            return configured if configured in PROTOCOLS else None
-    adapter_type = (getattr(provider, "adapter_type", "") or "").strip().lower()
-    return PROTOCOL_ALIASES.get(adapter_type)
+    return resolve_provider_protocol_from_values(
+        getattr(provider, "api_protocol", None),
+        getattr(provider, "adapter_type", ""),
+    )
 
 
 def resolve_model_protocol(provider, model=None):
-    """模型级 api_protocol 优先，其次 provider 默认/别名。"""
+    """模型级 api_protocol 优先，其次 provider 默认/别名（归一为五类协议）。"""
     if model is not None:
         configured = getattr(model, "api_protocol", None)
         if configured:
             configured = str(configured).strip()
             if configured:
-                return configured if configured in PROTOCOLS else None
+                return normalize_protocol(configured)
     return resolve_provider_protocol(provider)
 
 
@@ -267,5 +328,5 @@ def validate_model_name_for_path(model_name):
 
 
 def protocol_uses_model_in_path(protocol):
-    info = PROTOCOLS.get(protocol)
+    info = PROTOCOLS.get(normalize_protocol(protocol))
     return bool(info and info.get("path_uses_model"))
